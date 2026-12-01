@@ -13,11 +13,11 @@ import { taskWithQueuePosition, cancelTask, enqueueGeneration, enqueueNovelAnaly
 import { seedSampleProject } from './sample-project.js';
 import { ensureBuiltinAssets, listBuiltinAssets } from './builtin-assets.js';
 import { recommendForEvent } from './asset-recommend.js';
-import { redactLlmSecret, resolveLlmApiKey, resolveSavedSecret, testLlm, validateLlmConfig } from './story-analyzer.js';
+import { redactLlmSecret, resolveLlmApiKey, resolveSavedSecret, testLlm, validateLlmConfig } from './llm-client.js';
 import { sameEndpoint, sameLlmEndpoint } from '../shared/endpoint.mjs';
 import { registerBreezeRoutes, sendError } from './breeze-routes.js';
 import { registerBookImportRoutes } from './book-import-routes.js';
-import { oneClickMissingVoiceRoles, voiceNotReadyError } from './one-click.js';
+import { isSoundEvent, oneClickMissingVoiceRoles, planBreezeAutoCasting, planSoundAssets, voiceNotReadyError } from './one-click.js';
 import { annotateStaleness, generationVoiceMap, needsGenerationPredicate, staleLineCount } from './voice-references.js';
 import { registerProductionRoutes } from './production-routes.js';
 
@@ -231,10 +231,11 @@ app.post('/api/projects/:projectId/one-click', async (request, response, next) =
     if (!project.state.scenes?.length && !project.sourceText?.trim()) throw new Error('请先导入小说文本或手动创建场景');
     const config = await readConfig();
     validateProviderConfig(config);
-    // Breeze：有角色没锁参考音就不开跑（自动音色设计本轮不做），409 + missingVoiceRoles。
-    if (config.provider === 'breeze' && project.state.scenes?.length) {
+    // Breeze：由一键成片「音色」阶段自动设计并锁定未绑定角色的参考音；
+    // 只有其他无法自动分配音色的引擎才会返回非空 missingVoiceRoles（409 VOICE_NOT_READY）。
+    if (project.state.scenes?.length) {
       const missingVoiceRoles = oneClickMissingVoiceRoles(config, project.state);
-      if (missingVoiceRoles.length) return sendError(response, voiceNotReadyError(missingVoiceRoles), next);
+      if (config.provider === 'breeze' && missingVoiceRoles.length) return sendError(response, voiceNotReadyError(missingVoiceRoles), next);
     }
     response.status(202).json(enqueueOneClick({ projectId: project.id }));
   } catch (error) { next(error); }
@@ -248,17 +249,21 @@ app.post('/api/projects/:projectId/one-click-estimate', async (request, response
     const config = await readConfig();
     const dialogue = (project.state.scenes || []).flatMap((scene) => (scene.lines || []).filter((line) => line.type === 'dialogue'));
     // Count every line the run would generate: the pipeline's 音色 stage
-    // auto-maps unmapped characters first, so requests without a voiceId
-    // today are still billable lines (except genuinely unmappable ones, which
-    // the pipeline skips - hence the separate unmappedVoiceCount).
+    // auto-maps unmapped characters first (preset voices or Breeze auto-design),
+    // so requests without a voiceId today are still billable/generatable lines.
     // Breeze 只认锁定的参考音（与生成阶段 generationVoiceMap 一致）。
     const requests = buildGenerationRequests({ ...project.state, voiceMap: generationVoiceMap(config, project.state) }, { needGeneration: needsGenerationPredicate(config, project.state) });
     const mappable = requests.filter((item) => item.voiceId);
     const missingVoiceRoles = oneClickMissingVoiceRoles(config, project.state);
+    const autoDesignRoles = planBreezeAutoCasting(config, project.state);
+    const hasUnboundSounds = (project.state.scenes || []).some((scene) => (scene.lines || []).some((line) => isSoundEvent(line) && !line.assetUrl));
+    const soundPlan = planSoundAssets(project.state, hasUnboundSounds ? await listBuiltinAssets() : [], config);
     response.json({
-      // 与 GET voice-readiness 的 missingRoles 同形；Breeze 下非空时 POST one-click 会 409。
+      // 与 GET voice-readiness 的 missingRoles 同形；Breeze 已支持自动选角，此项为 []。
       missingVoiceRoles,
       voiceReady: missingVoiceRoles.length === 0,
+      autoDesignVoiceCount: autoDesignRoles.length,
+      autoDesignRoles: autoDesignRoles.map(({ roleId, name, lineCount, hasVoiceDescription }) => ({ roleId, name, lineCount, hasVoiceDescription })),
       provider: config.provider,
       sceneCount: project.state.scenes?.length || 0,
       dialogueCount: dialogue.length,
@@ -270,6 +275,13 @@ app.post('/api/projects/:projectId/one-click-estimate', async (request, response
       cacheHits: mappable.length ? await estimateGeneration(config, mappable, { projectId: project.id }) : (requests.length ? null : 0),
       cacheHitsUnknownCount: requests.length - mappable.length,
       ...(await estimateBillableCharacters(config, requests, { projectId: project.id })),
+      soundEventCount: soundPlan.totalCount,
+      unboundSoundCount: soundPlan.unboundCount,
+      autoBindableSoundCount: soundPlan.matched.length,
+      generatableSoundCount: soundPlan.toGenerate.length,
+      unmatchedSoundCount: soundPlan.unmatched.length,
+      sfxProvider: config.sfxProvider || 'demo',
+      sfxConfigured: soundPlan.sfxConfigured,
       needsLlm: !project.state.scenes?.length && !['demo'].includes(config.provider),
     });
   } catch (error) { next(error); }
@@ -299,7 +311,7 @@ app.post('/api/generate', async (request, response, next) => {
       const line = scene?.lines?.find((candidate) => candidate.id === item.lineId);
       if (!scene || !line || line.type !== 'dialogue') throw new Error('生成任务中存在无效的对白位置');
       if (!String(item.text || '').trim()) throw new Error('生成任务中存在空白台词');
-      return { ...normalizeEmotionOff(item), sceneId };
+      return { ...normalizeEmotionOff(item), speakerId: item.speakerId || line.speakerId, sceneId };
     });
     response.status(202).json(enqueueGeneration({ ...request.body, requests }));
   } catch (error) { next(error); }

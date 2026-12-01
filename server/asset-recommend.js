@@ -6,31 +6,41 @@
 // primary tag -> novel-style variants that imply it. Keys double as the
 // canonical vocabulary the builtin manifest tags are curated against.
 const SYNONYM_GROUPS = [
-  ['雨', '下雨', '雨天', '雨点', '雨水', '细雨', '大雨', '淋雨', '雨幕'],
+  ['雨', '下雨', '雨天', '雨点', '雨水', '细雨', '小雨', '大雨', '淋雨', '雨幕', '雨声', '雨打', '雨落'],
   ['暴雨', '倾盆', '瓢泼', '骤雨'],
   ['海', '大海', '海边', '海上', '浪', '波涛', '潮', '海面', '涛声'],
   ['城市', '都市', '街头', '马路', '车流', '市声'],
-  ['森林', '树林', '林间', '山林'],
+  ['森林', '树林', '林间', '山林', '松林', '松涛', '林梢', '竹林', '林中'],
   ['鸟', '鸟鸣', '鸟叫', '雀'],
-  ['篝火', '火堆', '柴火', '营火', '炉火', '火光'],
-  ['风', '刮风', '起风', '风声', '狂风', '夜风', '山风', '呼啸'],
-  ['室内', '房间', '屋内', '屋里', '房中'],
-  ['敲门', '叩门', '拍门', '叩响'],
-  ['门', '开门', '推门', '关门', '门轴', '吱呀'],
-  ['脚步', '脚步声', '走近', '踏入', '迈步', '踏'],
-  ['转场', '切换', '掠过', '划过', '风声'],
-  ['雷', '打雷', '雷声', '雷鸣', '闷雷', '雷雨'],
-  ['玻璃', '杯', '酒杯', '杯盏', '碰杯'],
-  ['人群', '人声', '众人', '嘈杂', '喧哗', '集市', '街市', '低语'],
-  ['心跳', '心脏', '胸口', '心口', '心悸'],
-  ['悬疑', '诡异', '阴森', '不祥', '谜'],
-  ['温暖', '温馨', '柔和', '暖'],
-  ['悲伤', '哀', '悲', '伤心', '泪', '哀伤', '离别'],
-  ['紧张', '惊', '惧', '危机', '危险', '紧绷', '恐惧'],
+  ['篝火', '火堆', '柴火', '营火', '炉火', '火光', '炭火', '火盆', '烛火', '壁炉', '噼啪'],
+  ['风', '刮风', '起风', '风声', '狂风', '夜风', '山风', '呼啸', '风雪', '朔风', '寒风', '松涛', '猎猎', '劲风', '冷风', '阴风', '疾风'],
+  ['室内', '房间', '屋内', '屋里', '房中', '大堂', '账房', '厅内', '帐中', '帐内', '堂内', '客栈', '大殿', '宫殿', '书房', '静室', '寺庙', '古庙'],
+  ['敲门', '叩门', '拍门', '叩响', '擂门'],
+  ['门', '开门', '推门', '关门', '门轴', '吱呀', '撞门', '踹门', '掩门', '破门', '门扉', '木门', '石门'],
+  ['脚步', '脚步声', '走近', '踏入', '迈步', '踏', '靴声', '马蹄', '马蹄声', '奔跑', '疾奔', '踏步', '急步', '碎石'],
+  ['转场', '切换', '掠过', '划过', '风声', '呼啸而过'],
+  ['雷', '打雷', '雷声', '雷鸣', '闷雷', '雷雨', '惊雷'],
+  ['玻璃', '杯', '酒杯', '杯盏', '碰杯', '茶盏', '瓷杯', '摔杯', '茶杯', '酒盏'],
+  ['人群', '人声', '众人', '嘈杂', '喧哗', '集市', '街市', '低语', '酒馆', '酒楼', '茶馆', '军营', '喧闹', '窃窃私语', '哄笑', '人声鼎沸'],
+  ['心跳', '心脏', '胸口', '心口', '心悸', '脉搏', '砰砰'],
+  ['悬疑', '诡异', '阴森', '不祥', '谜', '暗涌', '暗流', '试探', '大提琴', '低音', '权谋', '诡谲', '惊悚', '潜伏', '压抑', '神秘'],
+  ['温暖', '温馨', '柔和', '暖', '回忆', '舒缓', '温情', '宁静', '治愈', '轻松', '欢快', '明快', '钢琴'],
+  ['悲伤', '哀', '悲', '伤心', '泪', '哀伤', '离别', '悲凉', '苍凉', '萧瑟', '悲壮', '凄凉', '挽歌', '哽咽', '惆怅', '哀婉'],
+  ['紧张', '惊', '惧', '危机', '危急', '危险', '紧绷', '绷紧', '渐紧', '骤紧', '恐惧', '肃杀', '压迫', '对峙', '剑拔弩张', '杀机', '逼近', '僵持'],
+  ['推进', '渐强', '收拢', '骤起', '高潮', '爆发', '冲突', '紧迫', '战鼓', '鼓点', '急促', '追逐', '脉冲', '铜管', '厮杀'],
   ['夜', '夜晚', '深夜', '夜里', '午夜', '夜色'],
   ['晨', '清晨', '黎明', '拂晓', '天亮'],
   ['码头', '港口', '渡轮', '船', '汽笛'],
 ];
+
+// 时间词只做排序加权，单凭“夜/晨”不足以决定自动绑定（免得“深夜大漠”误绑雨声）。
+const TIME_PRIMARIES = new Set(['夜', '晨']);
+// 情绪词对配乐（music）是核心语义，但对环境声/动作音效不足以单独触发自动绑定
+// （免得“紧张地拔剑”误绑心跳声，或“大殿气氛紧张”误绑暴雨）。
+const MOOD_PRIMARIES = new Set(['悬疑', '温暖', '悲伤', '紧张', '推进']);
+// 通用分类/来源标签不参与用户自建素材的直接子串匹配。
+const GENERIC_TAGS = new Set(['本地导入', 'AI 生成', '自动生成', '内置', '音频', '音效', '环境', '环境声', '动作', '动作音效', '音乐', '背景音乐', '配乐']);
+const SCENE_MOOD_PLACEHOLDERS = new Set(['', '待导演', '待设定']);
 
 const CATEGORY_TO_TYPES = {
   环境: ['ambient'], 动作: ['sfx'], 关键音效: ['sfx'], 音乐: ['music'], 人物主题: ['music'],
@@ -39,6 +49,14 @@ const CATEGORY_TO_TYPES = {
 function assetTypes(asset) {
   if (asset.type && ['ambient', 'sfx', 'music'].includes(asset.type)) return [asset.type];
   return CATEGORY_TO_TYPES[asset.category] || [];
+}
+
+function isBuiltinAsset(asset) {
+  return asset?.source === 'builtin' || String(asset?.id || '').startsWith('builtin-');
+}
+
+function normalizePromptText(text) {
+  return String(text || '').trim().replace(/[\s，。、；：！？""''「」『』（）()—\-·,.!?;:'"]+/g, '').toLowerCase();
 }
 
 // Which canonical primaries a text mentions, weighted by how often: novels
@@ -61,22 +79,58 @@ function scoreAsset(asset, eventPrimaries, usageCount) {
   const tags = new Set(asset.tags || []);
   const name = String(asset.name || '');
   const mood = String(asset.mood || '');
-  let score = 0;
+  let semanticScore = 0;
   const matched = [];
   for (const [primary, count] of eventPrimaries) {
-    if (tags.has(primary)) { score += 4 * count; matched.push(primary); }
-    else if (mood.includes(primary)) { score += 3 * count; matched.push(primary); }
-    else if (name.includes(primary)) { score += 2 * count; matched.push(primary); }
+    if (tags.has(primary)) { semanticScore += 4 * count; matched.push(primary); }
+    else if (mood.includes(primary)) { semanticScore += 3 * count; matched.push(primary); }
+    else if (name.includes(primary)) { semanticScore += 2 * count; matched.push(primary); }
   }
   // Sounds already used elsewhere in the project get a small nudge: a
   // consistent sound world reuses its palette.
-  score += Math.min(2, usageCount || 0);
+  const usageBonus = Math.min(2, usageCount || 0);
+  return { score: semanticScore + usageBonus, semanticScore, matched };
+}
+
+// 项目自导入 / AI 生成的素材往往不在内置同义词表里（如“拔剑出鞘”“纸页撕裂”）：
+// 直接对照其 prompt、自定义标签与名称，方便跨场复用自己的素材库。
+function scoreProjectAssetDirect(asset, eventText, alreadyMatched) {
+  if (isBuiltinAsset(asset)) return { score: 0, matched: [] };
+  const text = String(eventText || '').trim();
+  if (!text) return { score: 0, matched: [] };
+  let score = 0;
+  const matched = [];
+  const normEvent = normalizePromptText(text);
+  const normPrompt = normalizePromptText(asset.prompt);
+  if (normPrompt && normEvent && normPrompt === normEvent) {
+    score += 12;
+    matched.push('描述一致');
+  }
+  const seen = new Set(alreadyMatched || []);
+  for (const rawTag of asset.tags || []) {
+    const tag = String(rawTag || '').trim();
+    if (tag.length < 2 || GENERIC_TAGS.has(tag) || seen.has(tag)) continue;
+    if (text.includes(tag)) {
+      score += 4;
+      matched.push(tag);
+      seen.add(tag);
+    }
+  }
+  const name = String(asset.name || '').trim();
+  if (name.length >= 2 && !GENERIC_TAGS.has(name) && !seen.has(name) && text.includes(name)) {
+    score += 4;
+    matched.push(name);
+  }
   return { score, matched };
 }
 
-// Pure: rank candidates for one sound event. candidates are builtin entries
-// plus the project's own assets (uploads and generated ones alike).
-export function recommendForEvent({ line, candidates, usageCounts = {}, limit = 5 } = {}) {
+function isStrongPrimary(lineType, primary) {
+  if (TIME_PRIMARIES.has(primary)) return false;
+  if (lineType !== 'music' && MOOD_PRIMARIES.has(primary)) return false;
+  return true;
+}
+
+function rankCandidates({ line, candidates, usageCounts = {} } = {}) {
   if (!line || !['ambient', 'sfx', 'music'].includes(line.type)) return [];
   const eventPrimaries = primariesIn(line.text);
   const moodPrimaries = primariesIn(line.mood || '');
@@ -85,11 +139,53 @@ export function recommendForEvent({ line, candidates, usageCounts = {}, limit = 
     if (!assetTypes(asset).includes(line.type)) continue;
     const usage = scoreAsset(asset, eventPrimaries, usageCounts[asset.id] || 0);
     const mood = scoreAsset(asset, moodPrimaries, 0);
-    const score = usage.score + mood.score;
+    const synonymMatched = [...new Set([...usage.matched, ...mood.matched])];
+    const direct = scoreProjectAssetDirect(asset, line.text, synonymMatched);
+    const semanticScore = usage.semanticScore + mood.semanticScore + direct.score;
+    const score = usage.score + mood.score + direct.score;
     if (score <= 0) continue;
-    const matched = [...new Set([...usage.matched, ...mood.matched])];
-    ranked.push({ ...asset, score, matched, reason: matched.length ? `匹配：${matched.join('、')}` : '类型匹配' });
+    const matched = [...new Set([...synonymMatched, ...direct.matched])];
+    const strongMatched = [
+      ...direct.matched,
+      ...synonymMatched.filter((primary) => isStrongPrimary(line.type, primary)),
+    ];
+    ranked.push({
+      asset,
+      score,
+      semanticScore,
+      matched,
+      strongMatched,
+      reason: matched.length ? `匹配：${matched.join('、')}` : '类型匹配',
+    });
   }
-  ranked.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name, 'zh'));
-  return ranked.slice(0, limit);
+  ranked.sort((a, b) => b.score - a.score || a.asset.name.localeCompare(b.asset.name, 'zh'));
+  return ranked;
+}
+
+// Pure: rank candidates for one sound event. candidates are builtin entries
+// plus the project's own assets (uploads and generated ones alike).
+export function recommendForEvent({ line, candidates, usageCounts = {}, limit = 5 } = {}) {
+  return rankCandidates({ line, candidates, usageCounts })
+    .slice(0, limit)
+    .map(({ asset, score, matched, reason }) => ({ ...asset, score, matched, reason }));
+}
+
+export const AUTO_BIND_MIN_SCORE = 4;
+
+// 一键成片自动选材：只接受有明确声学/语义命中且带可播 url 的候选；
+// 绝不因“用过一次”或单凭时间词（夜/晨）/非配乐情绪词强行硬凑。
+// 配乐（music）在自身描述未命中时，允许退一步参考场景情绪（scene.mood）。
+export function pickAssetForEvent({ line, scene = null, candidates = [], usageCounts = {}, minScore = AUTO_BIND_MIN_SCORE } = {}) {
+  if (!line || !['ambient', 'sfx', 'music'].includes(line.type)) return null;
+  const pickFrom = (targetLine) => rankCandidates({ line: targetLine, candidates, usageCounts })
+    .find((entry) => Boolean(entry.asset?.url) && entry.strongMatched.length > 0 && entry.semanticScore >= minScore) || null;
+  let picked = pickFrom(line);
+  if (!picked && line.type === 'music') {
+    const sceneMood = String(scene?.mood || '').trim();
+    if (sceneMood && !SCENE_MOOD_PLACEHOLDERS.has(sceneMood)) {
+      picked = pickFrom({ ...line, mood: `${line.mood || ''} ${sceneMood}`.trim() });
+    }
+  }
+  if (!picked) return null;
+  return { ...picked.asset, score: picked.score, semanticScore: picked.semanticScore, matched: picked.matched, reason: picked.reason };
 }

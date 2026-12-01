@@ -4,7 +4,7 @@ import { chainApi } from '../../lib/chain-api.js';
 import { BREEZE_LICENSE_FULL, BREEZE_TIME_NOTE, formatSeconds } from '../../lib/engine.js';
 import { singleAudio } from '../../lib/single-audio.js';
 import { useSingleAudio } from '../../lib/useSingleAudio.js';
-import { CONSENT_TEXT, DIMENSIONS, NEUTRAL_SUFFIX, SEED_TOOLTIP, TAKE_COUNT, cancelButtonText, designPrompt, dimensionsCovered, draftRemainingSeconds, isGenerating, lockedVoice, referenceWarningTexts, staleLineCount, takeQueueText, uploadChecks } from '../../lib/voice-design.js';
+import { CONSENT_TEXT, DIMENSIONS, NEUTRAL_SUFFIX, SEED_TOOLTIP, TAKE_COUNT, cancelButtonText, designPrompt, dimensionsCovered, draftRemainingSeconds, isGenerating, lockedVoice, pickReferenceTranscript, referenceWarningTexts, shortReferenceWarning, staleLineCount, takeQueueText, uploadChecks } from '../../lib/voice-design.js';
 import { LockDialog } from './LockDialog';
 
 const VERSION_NAMES = ['第 1 版', '第 2 版', '第 3 版', '第 4 版', '第 5 版', '第 6 版'];
@@ -76,6 +76,7 @@ function TakeCard({ take, draft, referenceText, picked, nameOf, onPick, onRetry,
         {Number.isFinite(take.durationSec) ? <span>{take.durationSec.toFixed(1)} 秒</span> : null}
         {Number.isFinite(take.f0Hz) ? <span title="平均基频">音高约 {Math.round(take.f0Hz)} Hz</span> : null}
       </div>
+      {shortReferenceWarning(take.durationSec, { context: 'take' }) ? <p className="take-near" role="note"><AlertTriangle size={12} aria-hidden="true" />{shortReferenceWarning(take.durationSec, { context: 'take' })}</p> : null}
       {take.nearestRoleId ? <p className="take-near"><AlertTriangle size={12} aria-hidden="true" />和{nameOf(take.nearestRoleId)}比较接近，建议从质感上拉开</p> : null}
       <SeedDetails seed={take.seed} id={`seed-${take.takeId}`} />
     </div>
@@ -92,7 +93,7 @@ function DescribeTab({ character, draft, actions, canGenerate, generating, testL
   const textRef = useRef(null);
   useEffect(() => { if (focusToken) window.requestAnimationFrame(() => textRef.current?.focus()); }, [focusToken]);
   const covered = dimensionsCovered(description);
-  const referenceText = draft.referenceText || '';
+  const referenceText = draft.referenceText || testLines?.[0] || '';
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const insert = (dim) => {
@@ -199,10 +200,12 @@ function LockedCard({ character, lines, onReplace, onUnlock }) {
   }, [voice?.referenceId, voice?.lockedAt]);
   return (
     <section className="vd-locked" aria-label="当前参考音色" tabIndex={-1} ref={cardRef}>
-      <div className="vd-locked-head"><LockKeyhole size={15} aria-hidden="true" /><strong>当前参考音色 · 第 {voice.version || 1} 版</strong></div>
+      <div className="vd-locked-head"><LockKeyhole size={15} aria-hidden="true" /><strong>当前参考音色 · 第 {voice.version || 1} 版{voice.auto ? ' · 自动选角' : ''}</strong></div>
+      {voice.auto ? <p className="vd-ai-note" role="status">由一键成片自动设计并锁定，不满意可随时点下方「更换参考音色」。</p> : null}
+      {shortReferenceWarning(voice.durationSec, { context: 'locked' }) ? <p className="stale-note" role="status"><AlertTriangle size={13} aria-hidden="true" />{shortReferenceWarning(voice.durationSec, { context: 'locked' })}</p> : null}
       {stale ? <p className="stale-note" role="status"><AlertTriangle size={13} aria-hidden="true" />{stale} 句需重渲：这些台词是用旧的参考音色生成的，去「制作中心 · 审听修句」逐句重渲。</p> : null}
       <dl className="vd-facts">
-        <div><dt>来源</dt><dd>{voice.source === 'uploaded' ? '上传录音' : '描述生成'}</dd></div>
+        <div><dt>来源</dt><dd>{voice.source === 'uploaded' ? '上传录音' : voice.auto ? '自动选角（可更换）' : '描述生成'}</dd></div>
         {Number.isFinite(voice.durationSec) ? <div><dt>时长</dt><dd>{voice.durationSec.toFixed(1)} 秒</dd></div> : null}
         {Number.isFinite(voice.f0Hz) ? <div><dt>音高</dt><dd>约 {Math.round(voice.f0Hz)} Hz</dd></div> : null}
         <div><dt>锁定时间</dt><dd>{formatTime(voice.lockedAt)}</dd></div>
@@ -228,7 +231,8 @@ export function VoiceDesignPanel({ character, characters, lines, draft, actions,
   const generating = isGenerating(draft);
   const locked = Boolean(character.voice?.referenceId);
   // 每一版只试一句（openapi 的 take 按 candidateIndex × lineIndex 生成；多句会成倍占用 Breeze）。
-  const testLines = lines.slice(0, 1).map((line) => line.text.slice(0, 200));
+  // 复用 18–60 字长句挑选 / 拼接 / 中性句兜底，避免首句太短（如“嗯。”“二月二，龙抬头。”）导致克隆声纹漂移。
+  const testLines = [pickReferenceTranscript(lines).slice(0, 200)];
   useEffect(() => { setReplacing(false); setTab('describe'); setUndo(null); }, [character.id]);
   useEffect(() => { if (focusToken) { setTab('describe'); setReplacing(false); } }, [focusToken]);
   useEffect(() => { singleAudio.stop(); }, [tab]);

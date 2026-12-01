@@ -270,8 +270,10 @@ paths:
               schema:
                 type: object
                 properties:
-                  missingVoiceRoles: { type: array, items: { $ref: '#/components/schemas/MissingRole' }, description: '与 voice-readiness.missingRoles 同形；非空时 Breeze 下 POST one-click 返回 409' }
+                  missingVoiceRoles: { type: array, items: { $ref: '#/components/schemas/MissingRole' }, description: '与 voice-readiness.missingRoles 同形；Breeze 下由「音色」阶段自动选角，此项为空数组' }
                   voiceReady: { type: boolean }
+                  autoDesignVoiceCount: { type: integer, minimum: 0, description: 'Breeze 模式下「音色」阶段预计自动设计并锁定的未绑定角色数' }
+                  autoDesignRoles: { type: array, items: { $ref: '#/components/schemas/MissingRole' }, description: 'Breeze 模式下待自动选角的角色列表' }
                   provider: { $ref: '#/components/schemas/Engine' }
                   sceneCount: { type: integer, minimum: 0 }
                   dialogueCount: { type: integer, minimum: 0 }
@@ -280,17 +282,25 @@ paths:
                   characters: { type: integer, minimum: 0 }
                   cacheHits: { type: [integer, 'null'], minimum: 0 }
                   cacheHitsUnknownCount: { type: integer, minimum: 0 }
+                  soundEventCount: { type: integer, minimum: 0, description: '全片环境声 / 动作音效 / 音乐事件总数' }
+                  unboundSoundCount: { type: integer, minimum: 0, description: '尚未绑定素材的声音事件数' }
+                  autoBindableSoundCount: { type: integer, minimum: 0, description: '一键成片「素材」阶段可直接从内置库或项目素材库自动匹配的事件数' }
+                  generatableSoundCount: { type: integer, minimum: 0, description: '未命中素材库、且已配置自定义音效服务时会调用 AI 生成的事件数' }
+                  unmatchedSoundCount: { type: integer, minimum: 0, description: '未命中素材库且无法自动生成的事件数（会跳过并写入需注意清单）' }
+                  sfxProvider: { type: string, enum: [demo, custom] }
+                  sfxConfigured: { type: boolean, description: '是否已配置可用的自定义音效生成服务' }
                   needsLlm: { type: boolean }
   /api/projects/{projectId}/one-click:
     post:
       operationId: postProjectsOneClick
       tags: [production]
-      summary: 一键成片（拆解 → 音色 → 生成 → 检查 → 导出），异步
+      summary: 一键成片（拆解 → 音色 → 生成 → 素材 → 体检 → 导出），异步
       description: |
-        Breeze 下有角色没锁参考音 → 409 VOICE_NOT_READY（details.missingVoiceRoles），不会开跑。
-        （没有场景、要先拆解的项目会在拆解后停下，任务 failed 且 result = { code: VOICE_NOT_READY, missingVoiceRoles }；
-        锁好参考音后 POST /api/tasks/{id}/retry 从「音色」阶段续跑。）
-        完成后 task.result 带 url、durationMs、scenes、segments、lufs、lufsReason、targetLufs。
+        Breeze 下「音色」阶段会为尚未锁定参考音的有台词角色按声音描述 / 性别 / 年龄自动调用 /voice_design 并锁定（标记 auto=true，绝不覆盖用户已锁定的参考音；可在角色音色页随时更换）。
+        若 Breeze 连不上则立即以 BREEZE_UNREACHABLE 停止（绝不回落付费引擎）；仅当全部角色自动选角失败且无任何可用音色时才以 VOICE_NOT_READY 失败。
+        「素材」阶段为未绑定的环境声 / 动作音效 / 音乐自动匹配内置库与项目素材（不覆盖用户已绑定素材）；
+        未命中且已配置自定义音效生成服务时调用 AI 生成；其余跳过并写入 result.attention，不中断成片导出。
+        完成后 task.result 带 url、attributionUrl、durationMs、scenes、segments、breezeAutoCast、soundSummary、lufs、lufsReason、targetLufs。
       parameters: [ { $ref: '#/components/parameters/projectId' } ]
       responses:
         '202': { description: '已入队，返回任务' }
@@ -580,7 +590,7 @@ components:
       type: string
       description: 响应 warnings[] 里的代码（请求成功，只是提示）
       enum:
-        - REFERENCE_SHORT          # 上传参考音 5–10 秒，短于推荐的 10–30 秒
+        - REFERENCE_SHORT          # 上传参考音 5–10 秒（短于推荐的 10–30 秒），或描述生成参考音 < 4 秒
     Error:
       type: object
       required: [error]
@@ -644,6 +654,7 @@ components:
         sfxSecretHint: { $ref: '#/components/schemas/SecretHint' }
         customHeaders: { type: string, description: 'JSON 字符串；名字含 authorization/token/key/secret 的头值显示为 __SAVED_SECRET__，原样回传即保留（地址没变时）' }
         sfxCustomHeaders: { type: string, description: '同 customHeaders 的脱敏规则' }
+        sfxTimeoutMs: { type: integer, minimum: 5000, maximum: 1800000, default: 120000, description: '自定义音效 HTTP 请求超时（毫秒）' }
         targetLufs: { type: number, example: -16 }
         endpoint: { type: string, description: '当前引擎那一槽的地址（resourceId、model、audioFormat 等平铺 TTS 字段同样反映当前引擎）' }
         ttsProviders:
@@ -692,6 +703,7 @@ components:
         referenceId: { type: string }
         audioHash: { type: string }
         source: { type: string, enum: [design, upload] }
+        auto: { type: boolean, description: 'true 表示由一键成片自动设计并锁定，用户可在角色音色页试听或更换' }
         version: { type: integer, minimum: 1 }
         breezeVoiceId: { type: string }
         audioUrl: { type: string }

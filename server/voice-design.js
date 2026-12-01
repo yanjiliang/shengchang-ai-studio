@@ -11,7 +11,7 @@ import path from 'node:path';
 import { breezeAudio, BreezeError } from './breeze.js';
 import { laneFor, PRIORITY } from './breeze-lane.js';
 import { createPersistentTask, getPersistentTask, listPersistentTasks, updatePersistentTask } from './database.js';
-import { runtimePaths } from './media-store.js';
+import { probeDuration, runtimePaths } from './media-store.js';
 import { ReferenceError, requireProjectRole } from './voice-references.js';
 
 export const DESIGN_LIMITS = Object.freeze({ descriptionMax: 500, testLinesMax: 5, testLineMaxChars: 200, countMin: 1, countMax: 5, countDefault: 3, takesMax: 15 });
@@ -103,8 +103,14 @@ export async function runVoiceDesignTask(task, config, { lane = laneFor('breeze'
         }
         const takeId = `${task.id}-${n}`;
         const filename = `take-${takeId}.wav`;
-        await writeFile(path.join(runtimePaths.MEDIA_DIR, filename), audio.buffer);
-        const take = { takeId, audioUrl: `/media/${filename}`, seed: audio.seed ?? seed, requestedSeed: seed, lineIndex, candidateIndex, text: testLines[lineIndex], mime: audio.mime, createdAt: Date.now() };
+        const filePath = path.join(runtimePaths.MEDIA_DIR, filename);
+        await writeFile(filePath, audio.buffer);
+        let durationSec = null;
+        try {
+          const seconds = await probeDuration(filePath);
+          if (Number.isFinite(seconds) && seconds > 0) durationSec = Math.round(seconds * 100) / 100;
+        } catch { durationSec = null; }
+        const take = { takeId, audioUrl: `/media/${filename}`, seed: audio.seed ?? seed, requestedSeed: seed, lineIndex, candidateIndex, text: testLines[lineIndex], mime: audio.mime, ...(durationSec !== null ? { durationSec } : {}), createdAt: Date.now() };
         takes.push(take);
         appendEvent(task.id, { type: 'take', ...take, queuePosition: lane.positionOf(task.id) }, { result: { takes } });
       }

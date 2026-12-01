@@ -230,20 +230,50 @@ export function voiceInstructions(request, { stableSpeaker = true, pauseWording 
 // 措辞 / 规则一改就要加 BREEZE_INSTRUCTION_VERSION（进 Breeze 缓存键）。
 // 豆包的 voiceInstructions / TTS_INSTRUCTION_VERSION 与此无关，保持不动。
 export const BREEZE_INSTRUCTION_MAX_CHARS = 300;
+// Breeze 旁白稳定性约束（仅 speakerId === 'narrator' 生效，角色对白与豆包缓存零变动）：
+// 1) 旁白潜台词常含第三人称他角描写（如“表现她听见自己被谈价时的惊慌”），在 cfg_scale=4 下极易把旁白声线拉偏，故不发送；
+// 2) 常规叙述（中性情绪或强度 < 40，且语速在 81–109 常规区间）走纯克隆（instruction: '' → tts_clone）；
+// 3) 仅强戏剧情绪（非中性且强度 ≥ 40）或极端语速（≤ 80 / ≥ 110）才走 tts_direction，并将 cfg_scale 降至 2.0。
+export const BREEZE_NARRATOR_MIN_EMOTION_SCALE = 0.4;
+export const BREEZE_NARRATOR_SLOW_SPEED = 0.8;
+export const BREEZE_NARRATOR_CFG_SCALE = 2.0;
+const BREEZE_NARRATOR_NEUTRAL_EMOTIONS = new Set([
+  '平实', '平稳', '平静', '平淡', '沉静', '克制', '温和', '安静', '朴素',
+  '叙述', '讲述', '解释', '坦然', '自然', '正常', '中性', '客观', '淡然', '舒缓', '从容',
+]);
+
+export function isBreezeNarrator(request = {}) {
+  return request?.speakerId === 'narrator';
+}
+
+export function isNarratorNeutralEmotion(emotion) {
+  const text = String(emotion || '').trim();
+  return !text || BREEZE_NARRATOR_NEUTRAL_EMOTIONS.has(text);
+}
+
 export function breezeInstruction(request = {}) {
   const parts = [];
+  const narrator = isBreezeNarrator(request);
   // 强度恰好 0（request.emotionOff）= 不要情绪：情绪那句和潜台词（情绪来由）都不写，只留语速；
   // 语速正常时什么都不剩 → ''（纯克隆）。
   const emotionOff = request.emotionOff === true;
-  const emotion = emotionOff ? '' : emotionClause(request);
+  const scale = Math.min(1, Math.max(0.1, numberOr(request.emotionScale, 0.4)));
+  const suppressEmotion = emotionOff || (narrator && (isNarratorNeutralEmotion(request.emotion) || scale < BREEZE_NARRATOR_MIN_EMOTION_SCALE));
+  const emotion = suppressEmotion ? '' : emotionClause(request);
   if (emotion) parts.push(emotion);
   const speed = Number(request.speed) || 1;
-  if (speed <= 0.9) parts.push('语速稍慢、从容');
+  const slowThreshold = narrator ? BREEZE_NARRATOR_SLOW_SPEED : 0.9;
+  if (speed <= slowThreshold) parts.push('语速稍慢、从容');
   else if (speed >= 1.1) parts.push('语速加快，说得紧凑一些');
-  const subtext = emotionOff ? '' : String(request.subtext || '').trim().slice(0, 100);
+  const subtext = emotionOff || narrator ? '' : String(request.subtext || '').trim().slice(0, 100);
   if (subtext) parts.push(`这句话的情绪来由是：${subtext}`);
   if (!parts.length) return '';
   return Array.from(`${parts.join('，')}。`).slice(0, BREEZE_INSTRUCTION_MAX_CHARS).join('');
+}
+
+export function breezeCfgScale(request = {}, instruction = breezeInstruction(request)) {
+  if (!isBreezeNarrator(request) || !instruction) return null;
+  return BREEZE_NARRATOR_CFG_SCALE;
 }
 
 // Breeze 在响应头 X-Instruction-B64 里回显它实际用的指令（base64 UTF-8）。没有这个头
@@ -293,6 +323,10 @@ async function synthesizeCustom(config, request) {
   try {
     const headers = parseJsonObject(config.customHeaders, '自定义请求头');
     if (config.accessKey && !Object.values(headers).some((value) => String(value).includes(config.accessKey))) headers.Authorization ||= `Bearer ${config.accessKey}`;
+    const breezeNarrator = config.breeze && isBreezeNarrator(request);
+    const breezeEmotionOff = config.breeze && request.emotionOff === true;
+    const instruction = config.breeze ? breezeInstruction(request) : (voiceInstructions(request, { stableSpeaker: config.ttsStableSpeaker !== false })[0] || '');
+    const cfgScale = config.breeze ? breezeCfgScale(request, instruction) : null;
     let body = interpolateTemplate(config.customBodyTemplate, {
       text: request.text, voiceId: request.voiceId, emotion: request.emotion || '',
       emotionScale: numberOr(request.emotionScale, 1), speed: request.speed || 1, model: config.model, resourceId: config.resourceId,
@@ -300,16 +334,26 @@ async function synthesizeCustom(config, request) {
       // 同一套情绪/节奏指令（与豆包 seed-tts-2.0 同源，含 TTS_INSTRUCTION_VERSION）。
       // Breeze：声场的指令为准（breezeInstruction，可能是 '' = 纯克隆）。其他 custom 服务
       // 沿用豆包同源的指令（含 TTS_INSTRUCTION_VERSION）。
-      instruction: config.breeze ? breezeInstruction(request) : (voiceInstructions(request, { stableSpeaker: config.ttsStableSpeaker !== false })[0] || ''),
+      instruction,
     });
     // Breeze 预设：显式种子（单句换种子重生成）才进请求体；没有就让服务用默认种子。
     // 强度 0（emotionOff）：emotion / subtext / emotionScale 整项不发（不是发空）——Breeze 服务在
     // 没有 instruction 时会拿 emotion / subtext 自己拼情绪指令（breeze-deploy/server.py voice_instruction）。
-    const breezeEmotionOff = config.breeze && request.emotionOff === true;
-    if (breezeEmotionOff || (config.breeze && Number.isSafeInteger(request.seed))) {
+    // 旁白同理：绝不发 subtext，常规/低强度叙述不发 emotion/emotionScale，带指令时附带较低 cfg_scale。
+    if (breezeEmotionOff || breezeNarrator || (config.breeze && Number.isSafeInteger(request.seed))) {
       const parsed = JSON.parse(body);
       if (breezeEmotionOff) { delete parsed.emotion; delete parsed.subtext; delete parsed.emotionScale; }
-      body = JSON.stringify({ ...parsed, ...(Number.isSafeInteger(request.seed) ? { seed: request.seed } : {}) });
+      else if (breezeNarrator) {
+        delete parsed.subtext;
+        const scale = Math.min(1, Math.max(0.1, numberOr(request.emotionScale, 0.4)));
+        if (isNarratorNeutralEmotion(request.emotion) || scale < BREEZE_NARRATOR_MIN_EMOTION_SCALE) {
+          delete parsed.emotion;
+          delete parsed.emotionScale;
+        }
+      }
+      if (cfgScale !== null) parsed.cfg_scale = cfgScale;
+      if (Number.isSafeInteger(request.seed)) parsed.seed = request.seed;
+      body = JSON.stringify(parsed);
     }
     const response = await fetch(config.endpoint, { method: 'POST', signal: timeout.signal, headers: { 'Content-Type': 'application/json', ...headers }, body });
     if (config.breeze && !response.ok) throw await upstreamError(response, '/tts');
@@ -404,7 +448,7 @@ function demoSound(request, config) {
 }
 
 async function synthesizeSoundCustom(config, request) {
-  const timeout = requestTimeout(120_000);
+  const timeout = requestTimeout(config.sfxTimeoutMs || 120_000);
   try {
     const headers = parseJsonObject(config.sfxCustomHeaders, '音效生成请求头');
     if (config.sfxAccessKey && !Object.values(headers).some((value) => String(value).includes(config.sfxAccessKey))) headers.Authorization ||= `Bearer ${config.sfxAccessKey}`;

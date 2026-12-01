@@ -38,7 +38,7 @@ export function jobEvents(task, { seen = 0, slotOffset = 0 } = {}) {
   const all = task?.result?.events || [];
   if (task?.kind === 'voice-design') {
     for (const event of all.slice(seen)) {
-      if (event.type === 'take' && (event.lineIndex ?? 0) === 0) events.push({ jobId: task.id, takeId: event.takeId, slot: (event.candidateIndex ?? 0) + slotOffset, status: 'ready', audioUrl: event.audioUrl, seed: event.seed ?? null });
+      if (event.type === 'take' && (event.lineIndex ?? 0) === 0) events.push({ jobId: task.id, takeId: event.takeId, slot: (event.candidateIndex ?? 0) + slotOffset, status: 'ready', audioUrl: event.audioUrl, seed: event.seed ?? null, ...(Number.isFinite(event.durationSec) ? { durationSec: event.durationSec } : {}) });
       if (event.type === 'take_failed' && (event.lineIndex ?? 0) === 0) events.push({ jobId: task.id, takeId: `${task.id}-failed-${event.candidateIndex ?? 0}`, slot: (event.candidateIndex ?? 0) + slotOffset, status: 'error', error: event.error || 'Breeze 返回错误' });
     }
   }

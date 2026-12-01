@@ -1,4 +1,4 @@
-import { BREEZE_INSTRUCTION_VERSION, TTS_INSTRUCTION_VERSION } from './model-adapters.js';
+import { BREEZE_INSTRUCTION_VERSION, TTS_INSTRUCTION_VERSION, breezeCfgScale, breezeInstruction, isBreezeNarrator } from './model-adapters.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -383,14 +383,24 @@ export function audioContentHash(config, request) {
   // Breeze + 强度 0（emotionOff）：请求体里不发 emotion / subtext / emotionScale，指令只剩语速，
   // 所以这三项不进键（值为 undefined，JSON 里整项消失）；其他情况键与之前逐字相同。
   const breezeEmotionOff = config.provider === 'breeze' && request.emotionOff === true;
+  // Breeze 旁白走稳定策略（不发 subtext、常规叙述走纯克隆、强戏剧情绪降 cfg_scale）：
+  // 缓存键直接跟随实际生效的 instruction + cfgScale，非旁白台词键逐字不变。
+  const breezeNarrator = config.provider === 'breeze' && isBreezeNarrator(request);
+  const narratorInstruction = breezeNarrator ? breezeInstruction(request) : undefined;
+  const narratorCfgScale = breezeNarrator ? breezeCfgScale(request, narratorInstruction) : null;
   return createHash('sha256').update(JSON.stringify({ ...ttsGeneratorKey(config), provider: config.provider, endpoint: config.provider === 'breeze' ? config.breezeEndpoint : config.endpoint, model: config.model, resourceId: config.resourceId, voiceId: request.voiceId, text: request.text,
-    subtext: breezeEmotionOff ? undefined : request.subtext, emotion: breezeEmotionOff ? undefined : request.emotion, emotionScale: breezeEmotionOff ? undefined : request.emotionScale, speed: request.speed, distance: request.distance, format: config.audioFormat, sampleRate: config.sampleRate,
+    subtext: breezeEmotionOff || breezeNarrator ? undefined : request.subtext,
+    emotion: breezeEmotionOff || breezeNarrator ? undefined : request.emotion,
+    emotionScale: breezeEmotionOff || breezeNarrator ? undefined : request.emotionScale,
+    speed: breezeNarrator ? undefined : request.speed,
+    distance: request.distance, format: config.audioFormat, sampleRate: config.sampleRate,
     // 只在出现时才加入：既有台词（无参考音、无显式 seed）的缓存键保持不变。
     // referenceHash = 角色参考音指纹（Breeze 参考音角色）；seed = 显式指定的生成种子。
     ...(request.referenceHash ? { referenceHash: request.referenceHash } : {}),
     ...(Number.isSafeInteger(request.seed) ? { seed: request.seed } : {}),
     // 强度恰好 0 = 不要情绪：只改 Breeze 指令，所以只进 Breeze 的键；豆包 / 自定义的键与 0036 逐字相同。
-    ...(breezeEmotionOff ? { emotionOff: true } : {}) })).digest('hex');
+    ...(breezeEmotionOff && !breezeNarrator ? { emotionOff: true } : {}),
+    ...(breezeNarrator ? { narratorInstruction, ...(narratorCfgScale !== null ? { cfgScale: narratorCfgScale } : {}) } : {}) })).digest('hex');
 }
 
 // Generated sound effects / beds: same content-addressed cache, different key

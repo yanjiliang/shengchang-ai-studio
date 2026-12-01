@@ -1,11 +1,11 @@
-// 一键成片 orchestrator (design doc B3). One persistent task walks five
+// 一键成片 orchestrator (design doc B3). One persistent task walks six
 // in-process stages; after each stage the checkpoint list is merged into the
 // task payload so a crash, cancel, or retry resumes from the last completed
 // stage instead of re-paying for finished work.
 //
-//   queued ─▶ 拆解 ─▶ 音色 ─▶ 生成 ─▶ 体检 ─▶ 导出 ─▶ completed
-//              │       │       │       │       │
-//              └───────┴───────┴───┬───┴───────┘
+//   queued ─▶ 拆解 ─▶ 音色 ─▶ 生成 ─▶ 素材 ─▶ 体检 ─▶ 导出 ─▶ completed
+//              │       │       │       │       │       │
+//              └───────┴───────┴───────┴───┬───┴───────┘
 //                                failed（completedStages 已落盘）
 //                                  │ retryTask / 服务重启恢复
 //                                  ▼
@@ -13,16 +13,26 @@
 //
 // The orchestrator NEVER enqueues child tasks: MAX_CONCURRENCY = 2 means
 // enqueue-and-wait would burn a worker slot for the whole run (eng-review A1).
-// Stage functions are called directly, reusing runGenerationRequests and
-// analyzeNovel in-process.
+// Stage functions are called directly, reusing runGenerationRequests,
+// generateSoundAsset, and analyzeNovel in-process.
+import { randomInt } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { pickAssetForEvent } from './asset-recommend.js';
+import { buildAttribution } from './attribution.js';
+import { breezeAudio, breezeHealth, isBreezeConnectionError } from './breeze.js';
+import { laneFor, PRIORITY } from './breeze-lane.js';
+import { ensureBuiltinAssets, listBuiltinAssets } from './builtin-assets.js';
 import { voiceDirectability } from './directable-voices.js';
 import { mergeAnalyzedCharacters, normalizeAge, normalizeGender } from './character-meta.js';
 import { buildGenerationRequests } from '../shared/generation-requests.mjs';
+import { BREEZE_FALLBACK_TRANSCRIPT, pickReferenceTranscript } from '../shared/reference-transcript.mjs';
 import { getPersistentTask, getProject, updatePersistentTask, updateProject } from './database.js';
-import { exportProjectTimeline, inspectProjectMedia } from './media-store.js';
+import { exportProjectTimeline, inspectProjectMedia, runtimePaths } from './media-store.js';
+import { validateSoundConfig } from './model-adapters.js';
 import { analyzeNovel } from './story-analyzer.js';
-import { applyResultsToProject, runGenerationRequests, summarizeBilling } from './task-manager.js';
-import { effectiveVoiceMap, generationVoiceMap, needsGenerationPredicate, staleLineCount, voiceReadiness } from './voice-references.js';
+import { applyResultsToProject, generateSoundAsset, runGenerationRequests, summarizeBilling } from './task-manager.js';
+import { effectiveVoiceMap, generationVoiceMap, lockReference, needsGenerationPredicate, setRoleAutoError, staleLineCount, transcodeToMonoWav, voiceDesignDescription, voiceReadiness } from './voice-references.js';
 
 // Preset roster (design OQ1: hardcoded known-good voices, simple > clever).
 // Demo accepts any voice id (pitch derives from the string). 豆包预设按
@@ -202,12 +212,82 @@ export function planCasting(characters, voiceMap, provider, resourceId, { scenes
   return { assignments, notes };
 }
 
+export const BREEZE_NEUTRAL_SUFFIX = '这段话用正常语速、平静中性的语气说，不带情绪。';
+export { BREEZE_FALLBACK_TRANSCRIPT };
+const BREEZE_GENDER_LABEL = { 男: '男声', 女: '女声' };
+const BREEZE_AGE_LABEL = { 儿童: '童声', 少年: '少年', 青年: '青年', 中年: '中年', 老年: '老年' };
+const BREEZE_NARRATOR_DESCRIPTION = '中性偏成熟声线，中低音区，沉稳清晰，语速平缓，吐字自然';
+const BREEZE_DEFAULT_DESCRIPTION = '自然清晰的中文人声，中音区，吐字清楚，语速平缓';
+
+// Breeze 自动选角用的声音描述：
+//   1. 优先拆解/用户给出的 voiceDescription 或「年龄+性别+角色描述」（voiceDesignDescription）
+//   2. 其次只有性别/年龄时拼一句基础声学描述
+//   3. 旁白用沉稳中性旁白描述
+//   4. 什么都没写时落回默认中性描述（usedFallback=true，写入需注意提醒用户可改）
+// 实际发给 Breeze /voice_design 的 instruction 会追加中性语气要求，避免参考音自带极端情绪。
+export function breezeAutoVoiceDescription(character = {}) {
+  const fromMeta = voiceDesignDescription(character);
+  let description = fromMeta;
+  let usedFallback = false;
+  if (!description) {
+    const gender = normalizeGender(character?.gender);
+    const age = normalizeAge(character?.age);
+    const prefix = [BREEZE_AGE_LABEL[age], BREEZE_GENDER_LABEL[gender]].filter(Boolean).join('');
+    if (prefix) description = `${prefix}，自然清晰，吐字清楚，语速适中`;
+    else if (character?.id === 'narrator' || character?.role === '叙事者') description = BREEZE_NARRATOR_DESCRIPTION;
+    else { description = BREEZE_DEFAULT_DESCRIPTION; usedFallback = true; }
+  }
+  const clean = description.trim().slice(0, 500);
+  const instruction = `${clean.replace(/[。.]?$/, '。')}${BREEZE_NEUTRAL_SUFFIX}`;
+  return { description: clean, instruction, usedFallback };
+}
+
+// 为 Breeze 自动选角挑一句适合克隆的参考文本：复用 shared/reference-transcript.mjs
+// （优先 24–60 / 18–60 字自然句子，过短拼接，仍不足则用标准中性句兜底）。
+export function pickAutoReferenceTranscript(roleId, scenes = []) {
+  const lines = (scenes || [])
+    .flatMap((scene) => (scene.lines || []).filter((line) => line.type === 'dialogue' && line.speakerId === roleId));
+  return pickReferenceTranscript(lines);
+}
+
+// 规划 Breeze 模式下「音色」阶段需要自动设计并锁定的角色：
+// 只包含“有待生成台词、且尚未锁定参考音”的角色——绝不覆盖已锁定的参考音，
+// 也不为全片台词都已就绪的角色白跑 GPU 音色设计。
+export function planBreezeAutoCasting(config, state = {}) {
+  if (config?.provider !== 'breeze') return [];
+  const needGeneration = needsGenerationPredicate(config, state);
+  const pendingRoleIds = new Set();
+  for (const scene of state?.scenes || []) {
+    for (const line of scene.lines || []) {
+      if (line.type === 'dialogue' && line.speakerId && String(line.text || '').trim() && needGeneration(line)) {
+        pendingRoleIds.add(line.speakerId);
+      }
+    }
+  }
+  if (!pendingRoleIds.size) return [];
+  const characters = new Map((state?.characters || []).map((character) => [character.id, character]));
+  return voiceReadiness(config, state).missingRoles
+    .filter((role) => pendingRoleIds.has(role.roleId))
+    .map((role) => {
+      const character = characters.get(role.roleId) || { id: role.roleId, name: role.name };
+      const { description, instruction, usedFallback } = breezeAutoVoiceDescription(character);
+      return {
+        ...role,
+        designDescription: description,
+        instruction,
+        transcript: pickAutoReferenceTranscript(role.roleId, state?.scenes),
+        usedFallbackDescription: usedFallback,
+      };
+    });
+}
+
 // 一键成片开跑前仍然没有音色的角色（与 voice-readiness 的 missingRoles 同形）：
-// Breeze = 没锁参考音的角色（不自动设计，本轮直接拦下）；其他引擎 = 预设选角之后
-// 仍分配不到音色的角色。
+// Breeze = 由「音色」阶段自动设计并锁定参考音，不再在开跑前拦住；
+// 其他引擎 = 预设选角之后仍分配不到音色的角色（如豆包克隆 seed-icl-2.0 / 自定义接口）。
 export function oneClickMissingVoiceRoles(config, state) {
+  if (config?.provider === 'breeze') return [];
   const { missingRoles } = voiceReadiness(config, state);
-  if (config.provider === 'breeze' || !missingRoles.length) return missingRoles;
+  if (!missingRoles.length) return [];
   const { assignments } = planCasting(state?.characters, effectiveVoiceMap(config, state), config.provider, config.resourceId, { scenes: state?.scenes });
   return missingRoles.filter((role) => !assignments[role.roleId]);
 }
@@ -230,17 +310,157 @@ function cancelledError() {
   return error;
 }
 
-// Breeze：只认锁定的参考音，不自动映射预设、不自动设计（自动设计等文本模型可用后再接）。
-// 缺参考音的角色记进注意事项，其台词在生成阶段跳过（不让整批失败）。
-// 正常情况下 POST /api/one-click 已经因 missingVoiceRoles 拦下；这里兜底断点续跑 / 并发修改。
-function breezeCastingNotes(config, state) {
-  const { missingRoles } = voiceReadiness(config, state);
-  if (!missingRoles.length) return [];
-  return [`${missingRoles.length} 个角色没有锁定参考音，相关台词未生成（请在角色音色页设计或上传参考音）：${missingRoles.map((role) => role.name).join('、')}`];
+const SOUND_EVENT_TYPES = new Set(['ambient', 'sfx', 'music']);
+const SOUND_EVENT_PLACEHOLDERS = new Set(['描述需要的音乐氛围', '描述需要的环境声音', '描述需要的动作音效', '描述需要的声音']);
+const SFX_CONNECTION_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH']);
+
+export function isSoundEvent(line) {
+  return Boolean(line && SOUND_EVENT_TYPES.has(line.type));
+}
+
+// 只有用户明确配置了可用的自定义音效生成服务（sfxProvider: 'custom' 且配置完整）
+// 才在一键成片里自动调用 AI 生成；默认的 demo 引擎只产出合成示意占位音，绝不自动塞进真实成片。
+export function isCustomSfxConfigured(config = {}) {
+  if (config?.sfxProvider !== 'custom') return false;
+  try { validateSoundConfig(config); return true; } catch { return false; }
+}
+
+function cleanSoundPrompt(text) {
+  const cleaned = String(text || '').trim();
+  if (!cleaned || SOUND_EVENT_PLACEHOLDERS.has(cleaned)) return '';
+  return cleaned;
+}
+
+function soundDurationMs(line) {
+  const explicit = Number(line?.mix?.durationMs);
+  if (Number.isFinite(explicit) && explicit >= 1_000 && explicit <= 60_000) return Math.round(explicit);
+  return line?.type === 'sfx' ? 4_000 : 16_000;
+}
+
+function formatAssetDuration(durationMs) {
+  const seconds = Math.max(0, Math.round((Number(durationMs) || 0) / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function formatSoundPreview(items, limit = 4) {
+  const names = items.slice(0, limit).map((item) => {
+    const label = String(item.text || item.label || item.lineId || '未命名事件').trim().slice(0, 18);
+    return item.error ? `${label}（${item.error}）` : label;
+  });
+  return items.length > limit ? `${names.join('、')}等 ${items.length} 项` : names.join('、');
+}
+
+function isSfxConnectionError(error) {
+  const code = error?.cause?.code || error?.code || '';
+  return SFX_CONNECTION_CODES.has(code);
+}
+
+// 纯函数：规划一键成片“素材”阶段要自动绑定、AI 生成与跳过的声音事件。
+// 预估接口（one-click-estimate）与实际执行共用这份逻辑，保证口径一致；
+// 用户已经绑定的事件（line.assetUrl 非空）永不覆盖，且其 assetId 计入使用频次以保持声景统一。
+export function planSoundAssets(state = {}, builtinAssets = [], config = {}) {
+  const scenes = state?.scenes || [];
+  const usageCounts = {};
+  let totalCount = 0;
+  let alreadyBoundCount = 0;
+  const unbound = [];
+  for (const scene of scenes) {
+    for (const line of scene.lines || []) {
+      if (!isSoundEvent(line)) continue;
+      totalCount += 1;
+      if (line.assetUrl) {
+        alreadyBoundCount += 1;
+        if (line.assetId) usageCounts[line.assetId] = (usageCounts[line.assetId] || 0) + 1;
+      } else {
+        unbound.push({ scene, line });
+      }
+    }
+  }
+  const candidates = [...(builtinAssets || []), ...(state?.assets || [])];
+  const sfxConfigured = isCustomSfxConfigured(config);
+  const matched = [];
+  const toGenerate = [];
+  const unmatched = [];
+  for (const { scene, line } of unbound) {
+    const prompt = cleanSoundPrompt(line.text);
+    const picked = prompt ? pickAssetForEvent({ line, scene, candidates, usageCounts }) : null;
+    if (picked) {
+      matched.push({ sceneId: scene.id, lineId: line.id, type: line.type, text: line.text || '', asset: picked, reason: picked.reason });
+      usageCounts[picked.id] = (usageCounts[picked.id] || 0) + 1;
+      continue;
+    }
+    if (prompt && sfxConfigured) {
+      toGenerate.push({ sceneId: scene.id, lineId: line.id, type: line.type, text: line.text || '', prompt, durationMs: soundDurationMs(line) });
+    } else {
+      unmatched.push({ sceneId: scene.id, lineId: line.id, type: line.type, text: line.text || '', label: line.label || '', reason: prompt ? 'no-match' : 'empty-prompt' });
+    }
+  }
+  return {
+    totalCount,
+    alreadyBoundCount,
+    unboundCount: unbound.length,
+    matched,
+    toGenerate,
+    unmatched,
+    sfxConfigured,
+  };
+}
+
+function buildGeneratedProjectAsset(item, clip, config = {}) {
+  const hashPart = String(clip?.contentHash || item.lineId || 'clip').slice(0, 12);
+  const durationMs = Number(clip?.durationMs) || item.durationMs;
+  return {
+    id: `gen-${hashPart}`,
+    name: item.prompt.slice(0, 20),
+    url: clip.url,
+    category: item.type === 'music' ? '音乐' : item.type === 'ambient' ? '环境' : '动作',
+    tags: ['AI 生成'],
+    color: '#8fb4ff',
+    durationMs,
+    mime: clip.mime || 'audio/mpeg',
+    duration: formatAssetDuration(durationMs),
+    source: 'generated',
+    license: 'AI 生成',
+    prompt: item.prompt,
+    provider: config.sfxProvider || 'custom',
+  };
+}
+
+function applySoundBindingsToProject(projectId, bindings, newAssets = []) {
+  if (!bindings.size && !newAssets.length) return;
+  const project = getProject(projectId);
+  if (!project) return;
+  const existingAssets = project.state.assets || [];
+  const existingIds = new Set(existingAssets.map((item) => item.id));
+  const toPrepend = newAssets.filter((asset) => asset?.id && !existingIds.has(asset.id));
+  const nextScenes = (project.state.scenes || []).map((scene) => ({
+    ...scene,
+    lines: (scene.lines || []).map((line) => {
+      if (!isSoundEvent(line) || line.assetUrl) return line;
+      const asset = bindings.get(line.id);
+      if (!asset?.url) return line;
+      return { ...line, assetUrl: asset.url, assetName: asset.name, assetId: asset.id, assetAuto: true };
+    }),
+  }));
+  updateProject(projectId, {
+    trustedAudio: true,
+    state: { ...project.state, assets: toPrepend.length ? [...toPrepend, ...existingAssets] : existingAssets, scenes: nextScenes },
+  });
 }
 
 export async function runOneClickPipeline(task, config, deps = {}) {
-  const { runGeneration = runGenerationRequests, analyze = analyzeNovel, exportTimeline = exportProjectTimeline, inspectMedia = inspectProjectMedia } = deps;
+  const {
+    runGeneration = runGenerationRequests,
+    analyze = analyzeNovel,
+    exportTimeline = exportProjectTimeline,
+    inspectMedia = inspectProjectMedia,
+    listBuiltin = listBuiltinAssets,
+    generateSound = generateSoundAsset,
+    preflight = breezeHealth,
+    designVoice = null,
+    transcodeReference = transcodeToMonoWav,
+    lockVoiceReference = lockReference,
+  } = deps;
   const completedStages = [...task.payload.completedStages || []];
   const done = (stage) => {
     completedStages.push(stage);
@@ -259,7 +479,7 @@ export async function runOneClickPipeline(task, config, deps = {}) {
       if (!project.sourceText?.trim()) throw new Error('项目既没有场景也没有小说原文，无法拆解');
       progress(8, '拆解 · 正在理解人物与场景结构');
       const analyzed = await analyze(config, { text: project.sourceText, filename: project.sourceFilename || 'novel.txt', name: project.name }, {
-        onProgress: ({ current, total, progress: percent }) => progress(8 + Math.round(percent * 0.2), `拆解 · 原文 ${current} / ${total} 段`),
+        onProgress: ({ current, total, progress: percent, message }) => progress(8 + Math.round(percent * 0.2), message ? `拆解 · ${message}` : `拆解 · 原文 ${current} / ${total} 段`),
         shouldCancel,
       });
       if (shouldCancel()) throw cancelledError();
@@ -268,16 +488,117 @@ export async function runOneClickPipeline(task, config, deps = {}) {
     }
   }
 
-  // Stage 2: 音色 - auto-map unmapped characters to preset voices.
-  // Breeze：不映射预设（见 breezeCastingNotes）。
+  // Stage 2: 音色 - auto-map unmapped characters.
+  // Breeze：为有待配台词、尚未锁定参考音的角色自动调用 /voice_design 并锁定参考音
+  // （标为 auto: true，绝不覆盖用户已锁定的参考音）；连不上时立即以 BREEZE_UNREACHABLE
+  // 停止，绝不回落到付费引擎。
   if (!skip('音色') && config.provider === 'breeze') {
-    // 拆解刚产出角色（开跑前没有场景、预检拦不住）时在这里停：任务以 VOICE_NOT_READY
-    // 失败、completedStages 含 拆解；锁好参考音后重试从 音色 继续。
-    const missing = oneClickMissingVoiceRoles(config, getProject(task.projectId)?.state || {});
-    if (missing.length) throw voiceNotReadyError(missing);
-    const notes = breezeCastingNotes(config, getProject(task.projectId)?.state || {});
-    updatePersistentTask(task.id, { payload: { castingNotes: notes } });
-    done('音色');
+    if (shouldCancel()) throw cancelledError();
+    const project = getProject(task.projectId);
+    const state = project?.state || {};
+    const toDesign = planBreezeAutoCasting(config, state);
+    if (!toDesign.length) {
+      updatePersistentTask(task.id, { payload: { castingNotes: [], failedVoiceRoleIds: [] } });
+      done('音色');
+    } else {
+      const pendingDialogueCount = buildGenerationRequests({ ...state, voiceMap: generationVoiceMap(config, state) }, { needGeneration: needsGenerationPredicate(config, state) }).length;
+      const health = await preflight(config, { lane: laneFor('breeze', config) });
+      if (shouldCancel()) throw cancelledError();
+      if (!health.reachable && ['unreachable', 'timeout'].includes(health.status)) {
+        const causeCode = health.status === 'timeout' ? 'BREEZE_TIMEOUT' : 'BREEZE_UNREACHABLE';
+        throw Object.assign(new Error(health.error || 'Breeze 服务连不上'), {
+          code: 'BREEZE_UNREACHABLE',
+          details: { causeCode, skippedCount: pendingDialogueCount, completedLineCount: 0, remainingLineCount: pendingDialogueCount, failures: [] },
+        });
+      }
+      // 兜底：若场景里有不在角色表里的说话人 id，先补一条最小角色记录，避免 lockReference 报 ROLE_NOT_FOUND。
+      const existingIds = new Set((state.characters || []).map((item) => item?.id));
+      const missingChars = toDesign
+        .filter((role) => !existingIds.has(role.roleId))
+        .map((role) => ({ id: role.roleId, name: role.name, role: role.roleId === 'narrator' ? '叙事者' : '角色', description: '' }));
+      if (missingChars.length) {
+        updateProject(task.projectId, { trustedAudio: true, state: { ...state, characters: [...(state.characters || []), ...missingChars] } });
+      }
+      const runDesignClip = designVoice || ((cfg, { text, instruction, seed, jobId }) => laneFor('breeze', cfg).run({
+        jobId,
+        priority: PRIORITY.batch,
+        fn: () => {
+          if (shouldCancel()) throw cancelledError();
+          return breezeAudio(cfg, '/voice_design', { text, instruction, seed });
+        },
+      }));
+      const usedSeeds = new Set();
+      const autoDesigned = [];
+      const failedRoles = [];
+      for (let index = 0; index < toDesign.length; index += 1) {
+        if (shouldCancel()) throw cancelledError();
+        const role = toDesign[index];
+        progress(29 + Math.round((index / toDesign.length) * 5), `音色 · 自动设计 ${index + 1} / ${toDesign.length}：${role.name}`);
+        let seed = randomInt(1, 2 ** 31 - 1);
+        while (usedSeeds.has(seed)) seed = randomInt(1, 2 ** 31 - 1);
+        usedSeeds.add(seed);
+        try {
+          const audio = await runDesignClip(config, { roleId: role.roleId, text: role.transcript, instruction: role.instruction, seed, jobId: task.id });
+          if (shouldCancel()) throw cancelledError();
+          const { wav, durationMs } = await transcodeReference(audio.buffer, { enforceDuration: false });
+          if (shouldCancel()) throw cancelledError();
+          await lockVoiceReference(config, {
+            projectId: task.projectId,
+            roleId: role.roleId,
+            wav,
+            transcript: role.transcript,
+            description: role.designDescription,
+            seed: Number.isSafeInteger(audio.seed) ? audio.seed : seed,
+            source: 'design',
+            auto: true,
+            durationMs,
+          });
+          autoDesigned.push(role);
+        } catch (error) {
+          if (error?.code === 'TASK_CANCELLED') throw cancelledError();
+          if (isBreezeConnectionError(error)) {
+            throw Object.assign(new Error(error.message || 'Breeze 服务连不上'), {
+              code: 'BREEZE_UNREACHABLE',
+              details: { causeCode: error.code, skippedCount: pendingDialogueCount, completedLineCount: 0, remainingLineCount: pendingDialogueCount, failures: [] },
+            });
+          }
+          const message = error?.message || '音色设计失败';
+          setRoleAutoError(task.projectId, role.roleId, message);
+          failedRoles.push({
+            roleId: role.roleId,
+            name: role.name,
+            lineCount: role.lineCount,
+            hasVoiceDescription: role.hasVoiceDescription,
+            voiceDescription: role.voiceDescription,
+            reason: `自动设计没成功：${message}`,
+          });
+        }
+      }
+      const afterState = getProject(task.projectId)?.state || {};
+      const lockedVoiceMap = generationVoiceMap(config, afterState);
+      const speakers = [...new Set((afterState.scenes || []).flatMap((scene) => (scene.lines || []).filter((line) => line.type === 'dialogue' && line.speakerId).map((line) => line.speakerId)))];
+      const hasAnyLockedSpeaker = speakers.some((id) => Boolean(lockedVoiceMap[id]));
+      if (failedRoles.length && !hasAnyLockedSpeaker) throw voiceNotReadyError(failedRoles);
+
+      const fallbackRoles = autoDesigned.filter((role) => role.usedFallbackDescription);
+      const notes = [];
+      if (autoDesigned.length) notes.push(`已为 ${autoDesigned.length} 个角色自动设计并锁定 Breeze 参考音（标记为「自动选角」，可在角色音色页试听或更换）：${autoDesigned.map((role) => role.name).join('、')}`);
+      if (fallbackRoles.length) notes.push(`${fallbackRoles.length} 个角色缺少声音描述，已按默认中性声线自动设计：${fallbackRoles.map((role) => role.name).join('、')}`);
+      if (failedRoles.length) notes.push(`${failedRoles.length} 个角色自动选角失败，相关台词未生成（请在角色音色页设计或上传参考音）：${failedRoles.map((role) => `${role.name}（${role.reason.replace(/^自动设计没成功：/, '')}）`).join('、')}`);
+      updatePersistentTask(task.id, {
+        payload: {
+          castingNotes: notes,
+          failedVoiceRoleIds: failedRoles.map((role) => role.roleId),
+          breezeAutoCast: {
+            designedCount: autoDesigned.length,
+            failedCount: failedRoles.length,
+            fallbackCount: fallbackRoles.length,
+            roleIds: autoDesigned.map((role) => role.roleId),
+          },
+        },
+      });
+      done('音色');
+    }
   }
   if (!skip('音色')) {
     const project = getProject(task.projectId);
@@ -335,7 +656,7 @@ export async function runOneClickPipeline(task, config, deps = {}) {
         projectId: task.projectId,
         sceneId,
         jobId: task.id,
-        onProgress: ({ index, total, message }) => progress(35 + Math.round(((processed + index) / Math.max(1, requests.length)) * 45), `生成 · ${scene?.title || '场景'} · ${message}`),
+        onProgress: ({ index, total, message }) => progress(35 + Math.round(((processed + index) / Math.max(1, requests.length)) * 40), `生成 · ${scene?.title || '场景'} · ${message}`),
         shouldCancel,
       });
       if (outcome.status === 'cancelled') throw cancelledError();
@@ -360,35 +681,166 @@ export async function runOneClickPipeline(task, config, deps = {}) {
     done('生成');
   }
 
-  // Stage 4: 体检 - media health report feeds the attention list.
+  // Stage 4: 素材 - auto-bind unbound sound events (ambient / sfx / music) from
+  // the builtin CC0 library + project assets; optionally fall back to AI SFX
+  // generation when the user configured a custom sound endpoint. Individual
+  // unmatched or failed sound events never block episode export — they land in
+  // the attention list for the creator to swap or fill in later.
+  if (!skip('素材')) {
+    if (shouldCancel()) throw cancelledError();
+    const project = getProject(task.projectId);
+    const state = project?.state || {};
+    const hasUnboundSounds = (state.scenes || []).some((scene) => (scene.lines || []).some((line) => isSoundEvent(line) && !line.assetUrl));
+    if (!hasUnboundSounds) {
+      done('素材');
+    } else {
+      progress(76, '素材 · 正在匹配声音素材库');
+      const builtinAssets = await listBuiltin();
+      if (shouldCancel()) throw cancelledError();
+      const plan = planSoundAssets(state, builtinAssets, config);
+      const bindings = new Map();
+      const newAssets = new Map();
+      for (const item of plan.matched) bindings.set(item.lineId, item.asset);
+      if (bindings.size) applySoundBindingsToProject(task.projectId, bindings, []);
+
+      let boundFromGenerated = 0;
+      let generatedClips = 0;
+      let generatedCacheHits = 0;
+      const failedSounds = [];
+      if (plan.toGenerate.length) {
+        const generatedByKey = new Map();
+        const failedByKey = new Map();
+        let serviceUnreachable = '';
+        for (let index = 0; index < plan.toGenerate.length; index += 1) {
+          if (shouldCancel()) {
+            if (newAssets.size) applySoundBindingsToProject(task.projectId, bindings, [...newAssets.values()]);
+            throw cancelledError();
+          }
+          const item = plan.toGenerate[index];
+          const dedupeKey = `${item.type}|${item.durationMs}|${item.prompt}`;
+          if (generatedByKey.has(dedupeKey)) {
+            bindings.set(item.lineId, generatedByKey.get(dedupeKey));
+            boundFromGenerated += 1;
+            continue;
+          }
+          if (failedByKey.has(dedupeKey)) {
+            failedSounds.push({ ...item, error: failedByKey.get(dedupeKey) });
+            continue;
+          }
+          if (serviceUnreachable) {
+            failedSounds.push({ ...item, error: serviceUnreachable });
+            continue;
+          }
+          progress(77 + Math.round((index / plan.toGenerate.length) * 7), `素材 · AI 生成 ${index + 1} / ${plan.toGenerate.length}：${item.prompt.slice(0, 18)}`);
+          try {
+            const clip = await generateSound(config, { prompt: item.prompt, durationMs: item.durationMs, type: item.type });
+            const asset = buildGeneratedProjectAsset(item, clip, config);
+            generatedByKey.set(dedupeKey, asset);
+            newAssets.set(asset.id, asset);
+            bindings.set(item.lineId, asset);
+            boundFromGenerated += 1;
+            generatedClips += 1;
+            if (clip.cached) generatedCacheHits += 1;
+          } catch (error) {
+            const message = error.name === 'AbortError' ? '音效生成请求超时' : (error.message || '音效生成失败');
+            failedByKey.set(dedupeKey, message);
+            failedSounds.push({ ...item, error: message });
+            if (isSfxConnectionError(error)) serviceUnreachable = `音效生成服务不可达（${message}）`;
+          }
+        }
+        applySoundBindingsToProject(task.projectId, bindings, [...newAssets.values()]);
+      }
+
+      const soundNotes = failedSounds.length
+        ? [`${failedSounds.length} 个声音事件 AI 生成失败，未进入成片（可在工作台手动获取素材）：${formatSoundPreview(failedSounds)}`]
+        : [];
+      updatePersistentTask(task.id, {
+        payload: {
+          soundNotes,
+          failedSoundLineIds: failedSounds.map((item) => item.lineId),
+          soundSummary: {
+            total: plan.totalCount,
+            alreadyBound: plan.alreadyBoundCount,
+            boundFromLibrary: plan.matched.length,
+            boundFromGenerated,
+            generatedClips,
+            generatedCacheHits,
+            failed: failedSounds.length,
+            unmatched: plan.unmatched.length,
+          },
+        },
+      });
+      done('素材');
+    }
+  }
+
+  // Stage 5: 体检 - media health report feeds the attention list.
   if (!skip('体检')) {
     if (shouldCancel()) throw cancelledError();
-    progress(82, '体检 · 正在检查音频文件健康');
+    progress(85, '体检 · 正在检查音频文件健康');
     await inspectMedia(getProject(task.projectId));
     done('体检');
   }
 
-  // Stage 5: 导出 - render the episode; the completion message carries the
+  // Stage 6: 导出 - render the episode; the completion message carries the
   // URL plus a plain-text attention list for everything automation could not
-  // finish (missing voices, stale lines, invalid files).
+  // finish (missing voices, stale lines, unbound sounds, invalid files).
   if (!skip('导出')) {
-    progress(86, '导出 · 正在渲染整集');
+    progress(87, '导出 · 正在渲染整集');
     const project = getProject(task.projectId);
     const media = await inspectMedia(project);
     const report = await exportTimeline({
       project: getProject(task.projectId), targetLufs: config.targetLufs,
-      shouldCancel, onProgress: ({ progress: percent, message }) => progress(86 + Math.round(percent * 0.13), `导出 · ${message}`),
+      shouldCancel, onProgress: ({ progress: percent, message }) => progress(87 + Math.round(percent * 0.12), `导出 · ${message}`),
     });
+    const finalProject = getProject(task.projectId);
     const billing = getPersistentTask(task.id)?.payload || {};
     const usageNotes = billing.missingUsageCount ? [`${billing.missingUsageCount} 句新生成的语音没有返回计费字数：计费字数 ${billing.billedCharacters ?? 0} 只是已知部分（服务端日志里有 [doubao-tts] 调试行）`] : [];
-    const attention = [...(billing.castingNotes || []), ...usageNotes, ...buildAttentionList(getProject(task.projectId), media, config)];
+    const failedSoundLineIds = new Set(billing.failedSoundLineIds || []);
+    const failedVoiceRoleIds = new Set(billing.failedVoiceRoleIds || []);
+    const attention = [
+      ...(billing.castingNotes || []),
+      ...(billing.soundNotes || []),
+      ...usageNotes,
+      ...buildAttentionList(finalProject, media, config, { failedSoundLineIds, failedVoiceRoleIds }),
+    ];
     const attentionNote = attention.length ? `\n需注意：\n${attention.join('\n')}` : '';
+    const breezeAutoCast = billing.breezeAutoCast || null;
+    const castNote = breezeAutoCast?.designedCount ? `，自动选角 ${breezeAutoCast.designedCount} 个角色` : '';
+    const soundSummary = billing.soundSummary || null;
+    const autoBoundTotal = (soundSummary?.boundFromLibrary || 0) + (soundSummary?.boundFromGenerated || 0);
+    const soundNote = autoBoundTotal
+      ? `，自动配齐 ${autoBoundTotal} 条声音素材${soundSummary?.boundFromGenerated ? `（素材库 ${soundSummary.boundFromLibrary}、AI 生成 ${soundSummary.boundFromGenerated}）` : ''}`
+      : '';
     const cacheNote = billing.cacheHits ? `，${billing.cacheHits} 句复用缓存（未调用接口、不计费）` : '';
+    let attributionUrl = '';
+    try {
+      const lines = (finalProject?.state?.scenes || []).flatMap((scene) => scene.lines || []);
+      const usesBuiltin = lines.some((line) => isSoundEvent(line) && String(line.assetId || '').startsWith('builtin-'));
+      const builtinIndex = usesBuiltin
+        ? (deps.listBuiltin ? new Map((await listBuiltin()).map((asset) => [asset.id, asset])) : await ensureBuiltinAssets())
+        : new Map();
+      const baseName = String(report.name || '').replace(/\.[^.]+$/, '');
+      if (baseName) {
+        const attribution = buildAttribution({ lines, assets: finalProject?.state?.assets || [], builtinIndex });
+        await mkdir(runtimePaths.EXPORT_DIR, { recursive: true });
+        await writeFile(path.join(runtimePaths.EXPORT_DIR, `${baseName}-来源清单.txt`), `${attribution}\n`, 'utf8');
+        attributionUrl = `/media/exports/${encodeURIComponent(`${baseName}-来源清单.txt`)}`;
+      }
+    } catch { /* attribution is best-effort; the export itself is done */ }
     done('导出');
     updatePersistentTask(task.id, {
       status: 'completed', progress: 100, completedAt: Date.now(),
-      message: `一键成片完成：${report.sceneCount} 个场景已导出${cacheNote}${attention.length ? `，${attention.length} 项待处理` : ''}${attentionNote}`,
-      result: { url: report.url, name: report.name, sceneCount: report.sceneCount, durationMs: report.durationMs, scenes: report.scenes || [], segments: report.segments || [], lufs: report.lufs ?? null, lufsReason: report.lufsReason ?? null, targetLufs: report.targetLufs ?? config.targetLufs ?? null, staleLineCount: staleLineCount(config, getProject(task.projectId)), attention, stages: completedStages, billedCharacters: billing.billedCharacters ?? null, freshCount: billing.freshCount ?? 0, cacheHits: billing.cacheHits ?? 0, missingUsageCount: billing.missingUsageCount ?? 0, results: billing.lineResults || [] },
+      message: `一键成片完成：${report.sceneCount} 个场景已导出${castNote}${soundNote}${cacheNote}${attention.length ? `，${attention.length} 项待处理` : ''}${attentionNote}`,
+      result: {
+        url: report.url, name: report.name, ...(attributionUrl ? { attributionUrl } : {}),
+        sceneCount: report.sceneCount, durationMs: report.durationMs, scenes: report.scenes || [], segments: report.segments || [],
+        lufs: report.lufs ?? null, lufsReason: report.lufsReason ?? null, targetLufs: report.targetLufs ?? config.targetLufs ?? null,
+        staleLineCount: staleLineCount(config, finalProject), attention, stages: completedStages,
+        ...(breezeAutoCast ? { breezeAutoCast } : {}),
+        ...(soundSummary ? { soundSummary } : {}),
+        billedCharacters: billing.billedCharacters ?? null, freshCount: billing.freshCount ?? 0, cacheHits: billing.cacheHits ?? 0, missingUsageCount: billing.missingUsageCount ?? 0, results: billing.lineResults || [],
+      },
     });
   }
 }
@@ -401,11 +853,11 @@ export function flagUndirectableVoices(voiceMap, characterIds) {
     .map((item) => ({ ...item, directable: voiceDirectability(item.voiceId) }));
 }
 
-function buildAttentionList(project, mediaReport, config = {}) {
+function buildAttentionList(project, mediaReport, config = {}, { failedSoundLineIds = new Set(), failedVoiceRoleIds = new Set() } = {}) {
   const attention = [];
   const state = { ...project.state, voiceMap: generationVoiceMap(config, project.state) };
   const speakers = [...new Set((state.scenes || []).flatMap((scene) => (scene.lines || []).filter((line) => line.type === 'dialogue' && line.speakerId).map((line) => line.speakerId)))];
-  const unmappedVoices = speakers.filter((id) => !state.voiceMap?.[id]);
+  const unmappedVoices = speakers.filter((id) => !state.voiceMap?.[id] && !failedVoiceRoleIds.has(id));
   if (unmappedVoices.length) attention.push(`${unmappedVoices.length} 个角色未绑定音色（相关台词未生成）`);
   const notDirectable = flagUndirectableVoices(state.voiceMap, speakers);
   if (notDirectable.length) attention.push(`${notDirectable.length} 个角色的音色未确认可导演（情绪/节奏指令可能不生效）：${notDirectable.map((item) => `${item.characterId}=${item.voiceId}${item.directable === false ? '（实测不可导演）' : '（未验证）'}`).join('、')}`);
@@ -413,6 +865,15 @@ function buildAttentionList(project, mediaReport, config = {}) {
   if (stale) attention.push(`${stale} 句音频已过期（台词或表演参数改过），进入成片的是旧音频`);
   const missing = (state.scenes || []).flatMap((scene) => (scene.lines || []).filter((line) => line.type === 'dialogue' && !line.audioUrl));
   if (missing.length) attention.push(`${missing.length} 句对白没有音频，未进入成片`);
+  const unboundSounds = (state.scenes || []).flatMap((scene) => (scene.lines || []).filter((line) => isSoundEvent(line) && !line.assetUrl && !failedSoundLineIds.has(line.id)));
+  if (unboundSounds.length) {
+    const hint = config?.sfxProvider === 'custom' && !isCustomSfxConfigured(config)
+      ? '自定义音效服务未配置完整，可在设置页补全接口地址或在工作台手动绑定'
+      : isCustomSfxConfigured(config)
+        ? '可在工作台手动绑定素材'
+        : '可在工作台手动绑定，或在设置中配置音效生成服务';
+    attention.push(`${unboundSounds.length} 个声音事件未匹配到素材，未进入成片（${hint}）：${formatSoundPreview(unboundSounds)}`);
+  }
   const invalid = mediaReport?.scenes?.reduce((sum, scene) => sum + (scene.invalidFileCount || 0), 0);
   if (invalid) attention.push(`${invalid} 个音频文件无法解码，请重新生成或重新绑定`);
   return attention;

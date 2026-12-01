@@ -7,9 +7,9 @@ import { after, describe, test } from 'node:test';
 // Same pattern as the other server tests: scratch runtime before imports.
 const scratch = mkdtempSync(path.join(tmpdir(), 'shengchang-oneclick-test-'));
 process.env.SHENGCHANG_RUNTIME_DIR = scratch;
-const { createProject, createPersistentTask, getPersistentTask, getProject, updateProject } = await import('./database.js');
+const { createProject, createPersistentTask, getPersistentTask, getProject, requestTaskCancellation, updateProject } = await import('./database.js');
 const { buildSampleState } = await import('./sample-project.js');
-const { characterGender, directionDemand, flagUndirectableVoices, mapCharactersToPresets, planCasting, presetVoicesFor, runOneClickPipeline } = await import('./one-click.js');
+const { BREEZE_FALLBACK_TRANSCRIPT, BREEZE_NEUTRAL_SUFFIX, breezeAutoVoiceDescription, characterGender, directionDemand, flagUndirectableVoices, isCustomSfxConfigured, mapCharactersToPresets, pickAutoReferenceTranscript, planBreezeAutoCasting, planCasting, planSoundAssets, presetVoicesFor, runOneClickPipeline } = await import('./one-click.js');
 const { voiceGeneration } = await import('./model-adapters.js');
 const { buildGenerationRequests } = await import('../shared/generation-requests.mjs');
 
@@ -342,5 +342,408 @@ describe('runOneClickPipeline 阶段断点', () => {
       ['l2', 'zh_male_m191_uranus_bigtts', false, null],
       ['l3', 'zh_female_cancan_uranus_bigtts', true, null],
     ]);
+  });
+});
+
+describe('一键成片 · 素材阶段（自动匹配 + AI 兜底 + 需注意）', () => {
+  const BUILTIN = [
+    { id: 'builtin-ambient-rain-light', name: '小雨 · 屋檐', type: 'ambient', url: '/media/builtin-ambient-rain-light.mp3', source: 'builtin', tags: ['雨', '小雨', '夜', '屋檐', '安静'], mood: '平静', durationMs: 24000 },
+    { id: 'builtin-ambient-wind', name: '山风 · 呜咽', type: 'ambient', url: '/media/builtin-ambient-wind.mp3', source: 'builtin', tags: ['风', '山风', '荒野', '呜咽', '呼啸'], mood: '荒凉', durationMs: 24000 },
+    { id: 'builtin-sfx-door-knock', name: '敲门 · 三声', type: 'sfx', url: '/media/builtin-sfx-door-knock.mp3', source: 'builtin', tags: ['敲门', '门', '到访', '叩门'], mood: '到访', durationMs: 4000 },
+    { id: 'builtin-music-pulse-tension', name: '逐升 · 脉冲推进', type: 'music', url: '/media/builtin-music-pulse-tension.mp3', source: 'builtin', tags: ['紧张', '推进', '脉冲', '追逐', '渐强'], mood: '推进', durationMs: 24000 },
+    { id: 'builtin-music-pad-suspense', name: '悬疑 · 低音持续音', type: 'music', url: '/media/builtin-music-pad-suspense.mp3', source: 'builtin', tags: ['悬疑', '紧张', '低音', '不安', '铺垫'], mood: '紧张', durationMs: 28000 },
+  ];
+  const customSfxConfig = {
+    provider: 'demo',
+    sfxProvider: 'custom',
+    sfxEndpoint: 'http://127.0.0.1:9999/sfx',
+    sfxCustomBodyTemplate: '{"prompt":"{{prompt}}","duration":{{durationSec}}}',
+  };
+
+  test('isCustomSfxConfigured：仅在 custom 且配置完整时启用 AI 音效兜底', () => {
+    assert.equal(isCustomSfxConfigured({ sfxProvider: 'demo' }), false);
+    assert.equal(isCustomSfxConfigured({ sfxProvider: 'custom', sfxEndpoint: '' }), false);
+    assert.equal(isCustomSfxConfigured({ sfxProvider: 'custom', sfxEndpoint: 'http://127.0.0.1:9/sfx', sfxCustomBodyTemplate: '{}' }), false);
+    assert.equal(isCustomSfxConfigured(customSfxConfig), true);
+  });
+
+  test('planSoundAssets 对真实 20 条内置清单规划三打白骨精：2 条命中，1 条纸页撕裂跳过', async () => {
+    const { readFileSync } = await import('node:fs');
+    const manifest = JSON.parse(readFileSync(new URL('./builtin-assets/manifest.json', import.meta.url), 'utf8'));
+    const allBuiltin = manifest.assets.map((asset) => ({ ...asset, id: `builtin-${asset.id}`, url: `/media/builtin-${asset.id}.mp3`, source: 'builtin' }));
+    const plan = planSoundAssets(buildSampleState(), allBuiltin, { provider: 'demo', sfxProvider: 'demo' });
+    assert.equal(plan.totalCount, 3);
+    assert.deepEqual(plan.matched.map((item) => item.lineId).sort(), ['sd-s01', 'sd-s03']);
+    assert.deepEqual(plan.unmatched.map((item) => item.lineId), ['sd-s02']);
+    assert.equal(plan.toGenerate.length, 0);
+  });
+
+  test('三打白骨精示例：自动绑定匹配到的山风与弦乐，未匹配的纸页撕裂在 demo 下不硬凑也不调 AI，写入需注意', async () => {
+    const project = createProject({ name: '三打素材', state: buildSampleState() });
+    const task = createPersistentTask({ kind: 'one-click', projectId: project.id, payload: { completedStages: ['拆解', '音色', '生成'] } });
+    let genCalls = 0;
+    await runOneClickPipeline(task, { provider: 'demo', sfxProvider: 'demo' }, {
+      listBuiltin: async () => BUILTIN,
+      generateSound: async () => { genCalls += 1; throw new Error('demo 音效引擎不应被自动调用'); },
+      inspectMedia: async () => ({ scenes: [], projectDurationMs: 0 }),
+      exportTimeline: async () => ({ url: '/media/exports/sanda.mp3', name: 'sanda.mp3', sceneCount: 3, durationMs: 5000 }),
+    });
+    assert.equal(genCalls, 0);
+    const updated = getProject(project.id);
+    const sounds = updated.state.scenes.flatMap((scene) => scene.lines.filter((line) => line.type !== 'dialogue'));
+    const byId = Object.fromEntries(sounds.map((line) => [line.id, line]));
+    assert.equal(byId['sd-s01'].assetId, 'builtin-ambient-wind');
+    assert.equal(byId['sd-s01'].assetAuto, true);
+    assert.equal(byId['sd-s03'].assetId, 'builtin-music-pulse-tension');
+    assert.equal(byId['sd-s03'].assetAuto, true);
+    assert.equal(byId['sd-s02'].assetUrl, undefined, '无匹配的纸页撕裂保持未绑定');
+    const finished = getPersistentTask(task.id);
+    assert.equal(finished.status, 'completed');
+    assert.ok(finished.payload.completedStages.includes('素材'));
+    assert.deepEqual(finished.result.soundSummary, {
+      total: 3, alreadyBound: 0, boundFromLibrary: 2, boundFromGenerated: 0, generatedClips: 0, generatedCacheHits: 0, failed: 0, unmatched: 1,
+    });
+    assert.match(finished.message, /自动配齐 2 条声音素材/);
+    assert.ok(finished.result.attention.some((item) => /1 个声音事件未匹配到素材.*纸页撕裂/.test(item)), JSON.stringify(finished.result.attention));
+    assert.ok(finished.result.attributionUrl, '整集导出应附带来源清单链接');
+  });
+
+  test('不覆盖用户已绑定的声音素材，且未命中时在已配置自定义音效服务下自动 AI 生成并按描述去重', async () => {
+    const state = {
+      characters: [{ id: 'linxia', name: '林夏', role: '角色' }],
+      voiceMap: { linxia: 'demo_1' },
+      assets: [{ id: 'user-rain', name: '自录雨声', category: '环境', url: '/media/user-rain.wav', tags: ['本地导入'] }],
+      scenes: [
+        {
+          id: 's1', title: '场1', lines: [
+            { id: 'd1', type: 'dialogue', speaker: '林夏', speakerId: 'linxia', text: '来了。', audioUrl: '/media/d1.wav' },
+            { id: 'a1', type: 'ambient', text: '雨夜窗前', assetUrl: '/media/user-rain.wav', assetName: '自录雨声', assetId: 'user-rain' },
+            { id: 'x1', type: 'sfx', text: '有人叩门三声' },
+            { id: 'x2', type: 'sfx', text: '纸页撕裂' },
+          ],
+        },
+        {
+          id: 's2', title: '场2', lines: [
+            { id: 'd2', type: 'dialogue', speaker: '林夏', speakerId: 'linxia', text: '撕了。', audioUrl: '/media/d2.wav' },
+            { id: 'x3', type: 'sfx', text: '纸页撕裂' },
+          ],
+        },
+      ],
+    };
+    const plan = planSoundAssets(state, BUILTIN, customSfxConfig);
+    assert.equal(plan.alreadyBoundCount, 1);
+    assert.deepEqual(plan.matched.map((item) => [item.lineId, item.asset.id]), [['x1', 'builtin-sfx-door-knock']]);
+    assert.deepEqual(plan.toGenerate.map((item) => item.lineId), ['x2', 'x3']);
+
+    const project = createProject({ name: '自定义音效兜底', state });
+    const task = createPersistentTask({ kind: 'one-click', projectId: project.id, payload: { completedStages: ['拆解', '音色', '生成'] } });
+    const generatedPrompts = [];
+    await runOneClickPipeline(task, customSfxConfig, {
+      listBuiltin: async () => BUILTIN,
+      generateSound: async (_cfg, sound) => {
+        generatedPrompts.push(sound);
+        return { url: '/media/gen-paper.wav', mime: 'audio/wav', contentHash: 'abcdef1234567890', durationMs: 3200, cached: false };
+      },
+      inspectMedia: async () => ({ scenes: [], projectDurationMs: 0 }),
+      exportTimeline: async () => ({ url: '/media/exports/custom-sfx.mp3', name: 'custom-sfx.mp3', sceneCount: 2, durationMs: 4000 }),
+    });
+    assert.equal(generatedPrompts.length, 1, '相同描述与时长的两处事件只调用一次 AI 生成');
+    assert.deepEqual(generatedPrompts[0], { prompt: '纸页撕裂', durationMs: 4000, type: 'sfx' });
+    const after = getProject(project.id);
+    const linesById = Object.fromEntries(after.state.scenes.flatMap((scene) => scene.lines).map((line) => [line.id, line]));
+    assert.equal(linesById.a1.assetId, 'user-rain', '用户已绑定的素材绝不被覆盖');
+    assert.equal(linesById.a1.assetAuto, undefined);
+    assert.equal(linesById.x1.assetId, 'builtin-sfx-door-knock');
+    assert.equal(linesById.x2.assetUrl, '/media/gen-paper.wav');
+    assert.equal(linesById.x3.assetUrl, '/media/gen-paper.wav');
+    assert.equal(linesById.x2.assetId, linesById.x3.assetId);
+    assert.equal(after.state.assets.filter((item) => item.id === linesById.x2.assetId).length, 1, '生成的素材只注册一条，不重复');
+    assert.equal(after.state.assets.find((item) => item.id === linesById.x2.assetId).source, 'generated');
+    const finished = getPersistentTask(task.id);
+    assert.deepEqual(finished.result.soundSummary, {
+      total: 4, alreadyBound: 1, boundFromLibrary: 1, boundFromGenerated: 2, generatedClips: 1, generatedCacheHits: 0, failed: 0, unmatched: 0,
+    });
+    assert.equal(finished.result.attention.some((item) => /声音事件/.test(item)), false, JSON.stringify(finished.result.attention));
+  });
+
+  test('单条 AI 音效失败不阻塞导出，连接拒绝时短路剩余 AI 请求，失败明细写入需注意', async () => {
+    const state = {
+      characters: [{ id: 'linxia', name: '林夏', role: '角色' }],
+      voiceMap: { linxia: 'demo_1' },
+      assets: [],
+      scenes: [{
+        id: 's1', title: '场1', lines: [
+          { id: 'd1', type: 'dialogue', speaker: '林夏', speakerId: 'linxia', text: '走吧。', audioUrl: '/media/d1.wav' },
+          { id: 'a1', type: 'ambient', text: '小雨敲打屋檐' },
+          { id: 'x1', type: 'sfx', text: '铁链拖地' },
+          { id: 'x2', type: 'sfx', text: '宝剑入鞘' },
+        ],
+      }],
+    };
+    const project = createProject({ name: '音效服务断连', state });
+    const task = createPersistentTask({ kind: 'one-click', projectId: project.id, payload: { completedStages: ['拆解', '音色', '生成'] } });
+    let calls = 0;
+    await runOneClickPipeline(task, customSfxConfig, {
+      listBuiltin: async () => BUILTIN,
+      generateSound: async () => {
+        calls += 1;
+        const err = new Error('fetch failed');
+        err.cause = { code: 'ECONNREFUSED' };
+        throw err;
+      },
+      inspectMedia: async () => ({ scenes: [], projectDurationMs: 0 }),
+      exportTimeline: async () => ({ url: '/media/exports/partial.mp3', name: 'partial.mp3', sceneCount: 1, durationMs: 2000 }),
+    });
+    assert.equal(calls, 1, '收到 ECONNREFUSED 后短路，不再逐条撞超时');
+    const after = getProject(project.id);
+    assert.equal(after.state.scenes[0].lines.find((line) => line.id === 'a1').assetId, 'builtin-ambient-rain-light', '素材库匹配到的事件依然正常绑定');
+    const finished = getPersistentTask(task.id);
+    assert.equal(finished.status, 'completed', 'AI 音效失败不能阻断整集导出');
+    const soundWarnings = finished.result.attention.filter((item) => /声音事件/.test(item));
+    assert.equal(soundWarnings.length, 1, '失败事件不重复出现在两条注意事项里');
+    assert.match(soundWarnings[0], /2 个声音事件 AI 生成失败.*铁链拖地.*宝剑入鞘/);
+  });
+
+  test('素材阶段 AI 生成中途取消：保留已绑定的素材库结果，不写素材断点', async () => {
+    const state = {
+      characters: [{ id: 'linxia', name: '林夏', role: '角色' }],
+      voiceMap: { linxia: 'demo_1' },
+      assets: [],
+      scenes: [{
+        id: 's1', title: '场1', lines: [
+          { id: 'd1', type: 'dialogue', speaker: '林夏', speakerId: 'linxia', text: '嗯。', audioUrl: '/media/d1.wav' },
+          { id: 'a1', type: 'ambient', text: '山风呼啸' },
+          { id: 'x1', type: 'sfx', text: '纸页撕裂' },
+          { id: 'x2', type: 'sfx', text: '弓弦拉满' },
+        ],
+      }],
+    };
+    const project = createProject({ name: '素材取消', state });
+    const task = createPersistentTask({ kind: 'one-click', projectId: project.id, payload: { completedStages: ['拆解', '音色', '生成'] } });
+    let genCalls = 0;
+    await assert.rejects(
+      runOneClickPipeline(task, customSfxConfig, {
+        listBuiltin: async () => BUILTIN,
+        generateSound: async () => {
+          genCalls += 1;
+          requestTaskCancellation(task.id);
+          return { url: '/media/gen-x1.wav', mime: 'audio/wav', contentHash: '1111222233334444', durationMs: 3000, cached: false };
+        },
+        inspectMedia: async () => { throw new Error('取消后不应到达体检'); },
+        exportTimeline: async () => { throw new Error('取消后不应到达导出'); },
+      }),
+      (error) => error.code === 'TASK_CANCELLED',
+    );
+    assert.equal(genCalls, 1);
+    assert.equal(getPersistentTask(task.id).payload.completedStages.includes('素材'), false);
+    const linesById = Object.fromEntries(getProject(project.id).state.scenes[0].lines.map((line) => [line.id, line]));
+    assert.equal(linesById.a1.assetId, 'builtin-ambient-wind', '已匹配的素材库结果应落盘保留');
+    assert.equal(linesById.x1.assetUrl, '/media/gen-x1.wav', '取消前已生成的音效也应落盘保留');
+    assert.equal(linesById.x2.assetUrl, undefined);
+  });
+
+  test('断点续跑：completedStages 已含“素材”时跳过素材匹配与 AI 生成', async () => {
+    const state = {
+      characters: [{ id: 'linxia', name: '林夏', role: '角色' }],
+      voiceMap: { linxia: 'demo_1' },
+      assets: [],
+      scenes: [{ id: 's1', title: '场1', lines: [{ id: 'd1', type: 'dialogue', speaker: '林夏', speakerId: 'linxia', text: '嗯。', audioUrl: '/media/d1.wav' }, { id: 'a1', type: 'ambient', text: '小雨' }] }],
+    };
+    const project = createProject({ name: '跳过素材', state });
+    const task = createPersistentTask({ kind: 'one-click', projectId: project.id, payload: { completedStages: ['拆解', '音色', '生成', '素材'] } });
+    let listCalls = 0;
+    await runOneClickPipeline(task, { provider: 'demo' }, {
+      listBuiltin: async () => { listCalls += 1; return BUILTIN; },
+      inspectMedia: async () => ({ scenes: [], projectDurationMs: 0 }),
+      exportTimeline: async () => ({ url: '/media/exports/skip.mp3', name: 'skip.mp3', sceneCount: 1, durationMs: 1000 }),
+    });
+    assert.equal(listCalls, 0);
+  });
+});
+
+describe('一键成片 · Breeze 自动选角', () => {
+  const breezeConfig = { provider: 'breeze', breezeEndpoint: 'http://127.0.0.1:4180' };
+  const fakeWav = Buffer.from('RIFF0000WAVEfmt ');
+  const fakeLock = (projectId) => async (_cfg, { roleId, transcript, description, seed, source, auto, durationMs }) => {
+    const project = getProject(projectId);
+    const ref = {
+      referenceId: `ref-${roleId}`, audioHash: `${roleId}-hash`.padEnd(64, '0'),
+      audioUrl: `/media/ref-${roleId}.wav`, transcript, description, seed, version: 1,
+      breezeVoiceId: `${roleId}-12345678`, source, ...(auto ? { auto: true } : {}), durationMs, createdAt: Date.now(),
+    };
+    updateProject(projectId, { trustedAudio: true, state: { ...project.state, voiceReferences: { ...(project.state.voiceReferences || {}), [roleId]: ref } } });
+    return { reference: ref, unchanged: false };
+  };
+
+  test('breezeAutoVoiceDescription 按优先级组装描述并追加中性语气句', () => {
+    const explicit = breezeAutoVoiceDescription({ id: 'a', voiceDescription: '青年女声，清亮灵动' });
+    assert.equal(explicit.description, '青年女声，清亮灵动');
+    assert.equal(explicit.usedFallback, false);
+    assert.equal(explicit.instruction, `青年女声，清亮灵动。${BREEZE_NEUTRAL_SUFFIX}`);
+
+    const genderAgeOnly = breezeAutoVoiceDescription({ id: 'b', gender: '男', age: '老年', description: '' });
+    assert.match(genderAgeOnly.description, /老年男声/);
+    assert.equal(genderAgeOnly.usedFallback, false);
+
+    const narrator = breezeAutoVoiceDescription({ id: 'narrator', name: '旁白', role: '叙事者' });
+    assert.equal(narrator.usedFallback, false);
+    assert.match(narrator.description, /沉稳/);
+
+    const bare = breezeAutoVoiceDescription({ id: 'c', name: '路人甲', description: '' });
+    assert.equal(bare.usedFallback, true);
+    assert.match(bare.instruction, new RegExp(BREEZE_NEUTRAL_SUFFIX));
+  });
+
+  test('pickAutoReferenceTranscript 优先选 18–60 字台词，避开过短语气词', () => {
+    const scenes = [{
+      id: 's1', lines: [
+        { type: 'dialogue', speakerId: 'a', text: '嗯。' },
+        { type: 'dialogue', speakerId: 'a', text: '山坳里起了薄雾，师父且在松树下歇息片刻，老孙去南山摘些鲜果来。' },
+        { type: 'dialogue', speakerId: 'b', text: '好。' },
+        { type: 'dialogue', speakerId: 'b', text: '我知道了。' },
+        { type: 'dialogue', speakerId: 'c', text: '走吧。' },
+        { type: 'dialogue', speakerId: 'c', text: '天黑前要赶到驿站。' },
+        { type: 'dialogue', speakerId: 'c', text: '别在这里耽搁太久。' },
+      ],
+    }];
+    assert.equal(pickAutoReferenceTranscript('a', scenes), '山坳里起了薄雾，师父且在松树下歇息片刻，老孙去南山摘些鲜果来。');
+    assert.equal(pickAutoReferenceTranscript('b', scenes), BREEZE_FALLBACK_TRANSCRIPT, '累计仍不足 15 字时使用标准中性参考句');
+    assert.equal(pickAutoReferenceTranscript('c', scenes), '走吧。 天黑前要赶到驿站。 别在这里耽搁太久。');
+  });
+
+  test('planBreezeAutoCasting 只选有待配台词且未锁定的角色，已配齐旧项目的角色不白跑设计', () => {
+    const state = {
+      characters: [{ id: 'a', name: '甲', voiceDescription: '男声' }, { id: 'b', name: '乙', voiceDescription: '女声' }],
+      voiceReferences: { a: { breezeVoiceId: 'a-11111111' } },
+      scenes: [{ id: 's1', lines: [
+        { id: 'l1', type: 'dialogue', speakerId: 'a', text: '已锁角色的新句。' },
+        { id: 'l2', type: 'dialogue', speakerId: 'b', text: '未锁角色的新句。' },
+      ] }],
+    };
+    assert.deepEqual(planBreezeAutoCasting(breezeConfig, state).map((item) => item.roleId), ['b']);
+    assert.deepEqual(planBreezeAutoCasting({ provider: 'demo' }, state), []);
+    // 已有其他引擎配好且不过期的音频：0 句待生成，不需要白跑 Breeze 音色设计。
+    const voicedByDoubao = {
+      characters: [{ id: 'b', name: '乙' }],
+      voiceReferences: {},
+      scenes: [{ id: 's1', lines: [{ id: 'l2', type: 'dialogue', speakerId: 'b', text: '旧句。', audioUrl: '/media/existing.wav', audioText: '旧句。', audioEngine: 'volcengine-api-key' }] }],
+    };
+    // 没有磁盘文件时 needsGenerationPredicate 仍认为缺文件（会触发），这里只验证已有锁定时返回空。
+    assert.deepEqual(planBreezeAutoCasting(breezeConfig, { ...voicedByDoubao, voiceReferences: { b: { breezeVoiceId: 'b-1' } } }), []);
+  });
+
+  test('部分角色自动选角失败不阻断成片：成功角色继续生成导出，失败角色记 voiceAutoError 并进需注意', async () => {
+    const state = {
+      characters: [
+        { id: 'a', name: '甲', voiceDescription: '青年男声' },
+        { id: 'b', name: '乙', voiceDescription: '青年女声' },
+      ],
+      voiceMap: {}, voiceReferences: {}, assets: [],
+      scenes: [{ id: 's1', title: '场', lines: [
+        { id: 'l1', type: 'dialogue', speaker: '甲', speakerId: 'a', text: '这一句应该正常生成。' },
+        { id: 'l2', type: 'dialogue', speaker: '乙', speakerId: 'b', text: '这一句因角色选角失败跳过。' },
+      ] }],
+    };
+    const project = createProject({ name: '部分失败', state });
+    const task = createPersistentTask({ kind: 'one-click', projectId: project.id, payload: { completedStages: ['拆解'] } });
+    const generatedFor = [];
+    await runOneClickPipeline(task, breezeConfig, {
+      preflight: async () => ({ reachable: true, status: 'ok' }),
+      designVoice: async (_cfg, { roleId }) => {
+        if (roleId === 'b') throw new Error('模型推理异常');
+        return { buffer: fakeWav, mime: 'audio/wav', seed: 101 };
+      },
+      transcodeReference: async (buf) => ({ wav: buf, durationMs: 6000, warnings: [] }),
+      lockVoiceReference: fakeLock(project.id),
+      runGeneration: async (_cfg, requests) => {
+        generatedFor.push(...requests.map((item) => item.lineId));
+        return { status: 'done', failures: [], results: requests.map((item) => ({ lineId: item.lineId, sceneId: item.sceneId, url: `/media/${item.lineId}.wav`, mime: 'audio/wav', text: item.text, synthesizedText: item.text, contentHash: `h-${item.lineId}`, voiceId: item.voiceId, engine: 'breeze', cached: false, createdAt: 1 })) };
+      },
+      inspectMedia: async () => ({ scenes: [], projectDurationMs: 0 }),
+      exportTimeline: async () => ({ url: '/media/exports/p.mp3', name: 'p.mp3', sceneCount: 1, durationMs: 2000 }),
+    });
+    assert.deepEqual(generatedFor, ['l1']);
+    const after = getProject(project.id);
+    assert.equal(after.state.voiceReferences.a.auto, true);
+    assert.equal(after.state.voiceReferences.b, undefined);
+    assert.equal(after.state.characters.find((c) => c.id === 'b').voiceAutoError, '模型推理异常');
+    const finished = getPersistentTask(task.id);
+    assert.equal(finished.status, 'completed');
+    assert.equal(finished.result.breezeAutoCast.designedCount, 1);
+    assert.equal(finished.result.breezeAutoCast.failedCount, 1);
+    assert.ok(finished.result.attention.some((item) => /1 个角色自动选角失败.*乙（模型推理异常）/.test(item)), JSON.stringify(finished.result.attention));
+    assert.equal(finished.result.attention.some((item) => /1 个角色未绑定音色/.test(item)), false, '已报过自动选角失败的角色不重复报未绑定');
+  });
+
+  test('自动选角中途 Breeze 断连 → BREEZE_UNREACHABLE，已锁好的角色保留，重试不再重做', async () => {
+    const state = {
+      characters: [{ id: 'a', name: '甲', voiceDescription: '男声' }, { id: 'b', name: '乙', voiceDescription: '女声' }],
+      voiceMap: {}, voiceReferences: {}, assets: [],
+      scenes: [{ id: 's1', title: '场', lines: [
+        { id: 'l1', type: 'dialogue', speaker: '甲', speakerId: 'a', text: '第一句。' },
+        { id: 'l2', type: 'dialogue', speaker: '乙', speakerId: 'b', text: '第二句。' },
+      ] }],
+    };
+    const project = createProject({ name: '选角断连', state });
+    const task = createPersistentTask({ kind: 'one-click', projectId: project.id, payload: { completedStages: ['拆解'] } });
+    await assert.rejects(
+      runOneClickPipeline(task, breezeConfig, {
+        preflight: async () => ({ reachable: true, status: 'ok' }),
+        designVoice: async (_cfg, { roleId }) => {
+          if (roleId === 'b') throw Object.assign(new Error('无法连接 Breeze'), { code: 'BREEZE_UNREACHABLE' });
+          return { buffer: fakeWav, mime: 'audio/wav', seed: 11 };
+        },
+        transcodeReference: async (buf) => ({ wav: buf, durationMs: 5000, warnings: [] }),
+        lockVoiceReference: fakeLock(project.id),
+      }),
+      (error) => error.code === 'BREEZE_UNREACHABLE' && error.details.remainingLineCount === 2,
+    );
+    assert.equal(getPersistentTask(task.id).payload.completedStages.includes('音色'), false);
+    assert.equal(getProject(project.id).state.voiceReferences.a.auto, true, '断连前已经锁好的角色甲必须保留');
+    assert.equal(getProject(project.id).state.voiceReferences.b, undefined);
+
+    // 重试时只为剩下的乙调用 /voice_design。
+    const retryTask = createPersistentTask({ kind: 'one-click', projectId: project.id, payload: getPersistentTask(task.id).payload });
+    const designedOnRetry = [];
+    await runOneClickPipeline(retryTask, breezeConfig, {
+      preflight: async () => ({ reachable: true, status: 'ok' }),
+      designVoice: async (_cfg, { roleId }) => { designedOnRetry.push(roleId); return { buffer: fakeWav, mime: 'audio/wav', seed: 22 }; },
+      transcodeReference: async (buf) => ({ wav: buf, durationMs: 5000, warnings: [] }),
+      lockVoiceReference: fakeLock(project.id),
+      runGeneration: async () => ({ status: 'done', results: [], failures: [] }),
+      inspectMedia: async () => ({ scenes: [], projectDurationMs: 0 }),
+      exportTimeline: async () => ({ url: '/media/exports/r.mp3', name: 'r.mp3', sceneCount: 1, durationMs: 1000 }),
+    });
+    assert.deepEqual(designedOnRetry, ['b']);
+  });
+
+  test('自动选角中途取消：保留已锁定角色，不写音色断点', async () => {
+    const state = {
+      characters: [{ id: 'a', name: '甲', voiceDescription: '男声' }, { id: 'b', name: '乙', voiceDescription: '女声' }],
+      voiceMap: {}, voiceReferences: {}, assets: [],
+      scenes: [{ id: 's1', title: '场', lines: [
+        { id: 'l1', type: 'dialogue', speaker: '甲', speakerId: 'a', text: '第一句。' },
+        { id: 'l2', type: 'dialogue', speaker: '乙', speakerId: 'b', text: '第二句。' },
+      ] }],
+    };
+    const project = createProject({ name: '选角取消', state });
+    const task = createPersistentTask({ kind: 'one-click', projectId: project.id, payload: { completedStages: ['拆解'] } });
+    const lockA = fakeLock(project.id);
+    await assert.rejects(
+      runOneClickPipeline(task, breezeConfig, {
+        preflight: async () => ({ reachable: true, status: 'ok' }),
+        designVoice: async () => ({ buffer: fakeWav, mime: 'audio/wav', seed: 33 }),
+        transcodeReference: async (buf) => ({ wav: buf, durationMs: 5000, warnings: [] }),
+        lockVoiceReference: async (cfg, input) => {
+          const locked = await lockA(cfg, input);
+          requestTaskCancellation(task.id);
+          return locked;
+        },
+      }),
+      (error) => error.code === 'TASK_CANCELLED',
+    );
+    assert.equal(getPersistentTask(task.id).payload.completedStages.includes('音色'), false);
+    assert.equal(getProject(project.id).state.voiceReferences.a.auto, true);
+    assert.equal(getProject(project.id).state.voiceReferences.b, undefined);
   });
 });

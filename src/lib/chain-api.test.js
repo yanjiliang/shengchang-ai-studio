@@ -72,11 +72,12 @@ test('normalizeLineTakes：没采用过时补一条原版，只用来对比', ()
   assert.deepEqual(accepted.takes.map((take) => take.takeId), ['t1']);
 });
 
-test('jobEvents：progress 0–100 → 0–1；音色设计事件带 slot（含 slotOffset）', () => {
-  const task = { id: 'j1', kind: 'voice-design', status: 'running', progress: 50, queuePosition: 0, result: { events: [{ type: 'take', takeId: 'a', candidateIndex: 0, lineIndex: 0, audioUrl: '/a' }, { type: 'take_failed', candidateIndex: 1, lineIndex: 0, error: '超时' }] } };
+test('jobEvents：progress 0–100 → 0–1；音色设计事件带 slot（含 slotOffset）与 durationSec', () => {
+  const task = { id: 'j1', kind: 'voice-design', status: 'running', progress: 50, queuePosition: 0, result: { events: [{ type: 'take', takeId: 'a', candidateIndex: 0, lineIndex: 0, audioUrl: '/a', durationSec: 6.4 }, { type: 'take_failed', candidateIndex: 1, lineIndex: 0, error: '超时' }] } };
   const { events, seen } = jobEvents(task, { slotOffset: 2 });
   assert.equal(seen, 2);
   assert.deepEqual(events.map((event) => [event.slot, event.status]), [[2, 'ready'], [3, 'error'], [undefined, 'running']]);
+  assert.equal(events[0].durationSec, 6.4);
   assert.equal(events.at(-1).progress, 0.5);
   assert.equal(jobEvents(task, { seen: 2 }).events.length, 1);
   const failed = jobEvents({ id: 'j2', status: 'failed', error: 'Breeze 不可用' }).events.at(-1);

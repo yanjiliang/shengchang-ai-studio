@@ -11,11 +11,12 @@
 // - voiceReferences 由服务端持有：浏览器整份保存项目时不能覆盖它（见 database.js）。
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { buildGenerationRequest } from '../shared/generation-requests.mjs';
+import { DISTANCE_OPTIONS } from '../shared/mix-defaults.mjs';
 import { audioContentHash, getProject, updateProject } from './database.js';
 import { missingDialogueFiles, runtimePaths } from './media-store.js';
 import { BreezeError, listBreezeVoices, registerBreezeVoice } from './breeze.js';
@@ -192,8 +193,8 @@ export async function healReferenceRegistration(config, reference) {
 export const isBreezeRejection = (error) => error?.code === 'BREEZE_UPSTREAM' && [400, 404, 422].includes(error.upstreamStatus);
 
 // 锁定：wav 已经是单声道 wav。先注册到 Breeze，成功后才写项目——Breeze 不可达
-// 时项目里不会留下一个“锁了但用不了”的参考。
-export async function lockReference(config, { projectId, roleId, wav, transcript, description = '', seed = null, source, durationMs = null }) {
+// 时项目里不会留下一个“锁了但用不了”的参考。auto=true 标记“由一键成片自动设计”。
+export async function lockReference(config, { projectId, roleId, wav, transcript, description = '', seed = null, source, auto = false, durationMs = null }) {
   if (config.provider !== 'breeze') throw new ReferenceError('当前语音引擎不是 Breeze：角色参考音只在 Breeze 引擎下可用', { status: 409, code: 'ENGINE_NOT_BREEZE' });
   return withRoleLock(`${projectId}|${roleId}`, async () => {
     const { project } = requireProjectRole(projectId, roleId);
@@ -201,21 +202,42 @@ export async function lockReference(config, { projectId, roleId, wav, transcript
     const current = project.state.voiceReferences?.[roleId];
     const breezeVoiceId = breezeVoiceIdFor(roleId, audioHash);
     const target = referenceFilePath(audioHash);
-    try { await access(target); } catch { await writeFile(target, wav); }
+    try { await access(target); } catch { await mkdir(runtimePaths.MEDIA_DIR, { recursive: true }); await writeFile(target, wav); }
+    const clearAutoError = (characters = []) => characters.map((character) => (
+      character?.id === roleId && character.voiceAutoError ? { ...character, voiceAutoError: '' } : character
+    ));
     if (current?.audioHash === audioHash) {
       await registerReference(config, current, wav);
+      // 同一段音频由用户手动重新锁定时，清除 auto 标记，表示已由人工确认。
+      if (!auto && current.auto) {
+        const { auto: _dropped, ...manualRef } = current;
+        const fresh = getProject(projectId);
+        updateProject(projectId, { trustedAudio: true, state: { ...fresh.state, characters: clearAutoError(fresh.state.characters), voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: manualRef } } });
+        return { reference: manualRef, unchanged: true };
+      }
       return { reference: current, unchanged: true };
     }
     const reference = {
       referenceId: randomUUID(), audioHash, audioUrl: referenceFileUrl(audioHash), transcript,
       description: String(description || '').slice(0, 500), seed: Number.isSafeInteger(seed) ? seed : null,
-      version: (Number(current?.version) || 0) + 1, breezeVoiceId, source, durationMs, createdAt: Date.now(),
+      version: (Number(current?.version) || 0) + 1, breezeVoiceId, source, ...(auto ? { auto: true } : {}), durationMs, createdAt: Date.now(),
     };
     await registerReference(config, reference, wav);
     const fresh = getProject(projectId);
-    updateProject(projectId, { trustedAudio: true, state: { ...fresh.state, voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: reference } } });
+    updateProject(projectId, { trustedAudio: true, state: { ...fresh.state, characters: clearAutoError(fresh.state.characters), voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: reference } } });
     return { reference, unchanged: false };
   });
+}
+
+// 一键成片自动设计某个角色失败时记录原因，前端角色音色页据此展示「自动设计没成功 · 原因」。
+export function setRoleAutoError(projectId, roleId, reason) {
+  const project = getProject(projectId);
+  if (!project) return;
+  const text = String(reason || '').trim().slice(0, 240);
+  const characters = (project.state.characters || []).map((character) => (
+    character?.id === roleId ? { ...character, voiceAutoError: text } : character
+  ));
+  updateProject(projectId, { trustedAudio: true, state: { ...project.state, characters } });
 }
 
 // 生成时的解析：Breeze 下有参考音的角色 → voiceId 换成注册的 Breeze voice，
@@ -252,6 +274,27 @@ export function expectedAudioHash(config, state, line, voiceMap = effectiveVoice
   return resolved.voiceId ? audioContentHash(config, resolved) : null;
 }
 
+const DISTANCE_CANDIDATES = ['', ...DISTANCE_OPTIONS];
+
+// 说话距离由混音层（media-store.js）实时模拟，豆包 / Breeze / 演示引擎都不发 distance。
+// 为保持既有音频缓存键（audioContentHash）零变动，仅在判断 stale / 影响范围时把
+// “只改了距离”视为未过期；自定义引擎模板若显式使用 {{distance}} 则照旧判定过期。
+function ttsUsesDistance(config) {
+  return config?.provider === 'custom' && String(config.customBodyTemplate || '').includes('{{distance}}');
+}
+
+function matchesExpectedAudioHash(config, state, line, voiceMap) {
+  if (!line.audioHash) return false;
+  if (expectedAudioHash(config, state, line, voiceMap) === line.audioHash) return true;
+  if (ttsUsesDistance(config)) return false;
+  const current = String(line.distance || '');
+  for (const distance of DISTANCE_CANDIDATES) {
+    if (distance === current) continue;
+    if (expectedAudioHash(config, state, { ...line, distance }, voiceMap) === line.audioHash) return true;
+  }
+  return false;
+}
+
 // stale：已有音频与“现在生成会得到的”不符，纯由缓存键推导：按当前台词/参数复算的
 // hash ≠ 台词上存的 audioHash 就是 stale（台词改回原文、参数改回去都会自动恢复）。
 // reason 'text' = 台词与音频原文（audioText）不同；否则 'params' = 情绪/语速/音色/
@@ -262,8 +305,7 @@ export function lineStaleness(config, state, line, voiceMap = effectiveVoiceMap(
   if (line.type !== 'dialogue' || !line.audioUrl) return { stale: false, staleReason: null };
   const textChanged = typeof line.audioText === 'string' ? String(line.text ?? '') !== line.audioText : Boolean(line.audioStale);
   if (!line.audioHash || (line.audioEngine && line.audioEngine !== (config.provider || ''))) return textChanged ? { stale: true, staleReason: 'text' } : { stale: false, staleReason: null };
-  const expected = expectedAudioHash(config, state, line, voiceMap);
-  if (expected === line.audioHash) return { stale: false, staleReason: null };
+  if (matchesExpectedAudioHash(config, state, line, voiceMap)) return { stale: false, staleReason: null };
   // e2e7 升级检查：d04fa3f（4174 生产）配的句子有 audioHash、没有 audioEngine。哈希对不上时分不清是
   // “参数改了”还是“当时是别的引擎配的”（demo / 自定义的句子在启用豆包后全部对不上），按“别的引擎”处理、
   // 只看文本——否则升级后一键成片会拿豆包把没改过的老句子整批重配。代价：老句子同引擎下只改情绪 / 语速
@@ -357,7 +399,7 @@ export function referenceImpact(config, project, roleId) {
   for (const scene of state.scenes || []) {
     for (const line of scene.lines || []) {
       if (line.type !== 'dialogue' || line.speakerId !== roleId || !line.audioUrl) continue;
-      if (line.audioHash !== expectedAudioHash(config, state, line, voiceMap)) lineIds.push(line.id);
+      if (!matchesExpectedAudioHash(config, state, line, voiceMap)) lineIds.push(line.id);
     }
   }
   return { affectedLineCount: lineIds.length, lineIds };

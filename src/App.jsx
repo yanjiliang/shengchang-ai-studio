@@ -27,7 +27,7 @@ import { buildGenerationRequest } from '../shared/generation-requests.mjs';
 import { labVariantRequest, normalizeLinePatch } from './lib/direction-lab.js';
 import { billingSummary, billingText, estimateCacheText, estimateCostText } from './lib/billing';
 import { breezeEstimateText, engineOf, isBreeze } from './lib/engine.js';
-import { EXPORT_ONLY_DIALOGUE, exportOnlyDialogue, goFixText, missingDetail, missingText, missingVoiceRoles, oneClickPlan } from './lib/one-click.js';
+import { EXPORT_ONLY_DIALOGUE, autoDesignVoiceText, exportOnlyDialogue, goFixText, missingDetail, missingText, missingVoiceRoles, oneClickPlan } from './lib/one-click.js';
 import { chainApi } from './lib/chain-api.js';
 import { referenceFromVoice } from './lib/voice-design.js';
 import { useBreezeStatus } from './lib/useBreezeStatus.js';
@@ -447,7 +447,7 @@ function App() {
     // 不写 voiceMap：Breeze 生成不看 voiceMap，切回豆包时也不能把 referenceId 当成豆包音色。
     const voiceReferences = { ...(state.voiceReferences || {}) };
     if (voice?.referenceId) voiceReferences[characterId] = referenceFromVoice(voice); else delete voiceReferences[characterId];
-    persistState({ ...state, voiceReferences, characters: (state.characters || []).map((character) => character.id === characterId ? { ...character, voice: voice || null, voiceHistory: voiceHistory || [] } : character) });
+    persistState({ ...state, voiceReferences, characters: (state.characters || []).map((character) => character.id === characterId ? { ...character, voice: voice || null, voiceHistory: voiceHistory || [], ...(voice?.referenceId ? { voiceAutoError: '' } : {}) } : character) });
     // 重新读一次项目：服务端会按新的参考音色重新算每句的 stale（需重渲）。
     window.setTimeout(() => refreshProjects(project?.id).catch((error) => setToast(error.message)), 600);
   };
@@ -546,10 +546,10 @@ function App() {
       setToast(`已归档「${target.name}」`);
     } catch (error) { setToast(error.message); }
   };
-  const bindAsset = (asset, line) => { updateLine(line.id, { assetUrl: asset.url, assetName: asset.name, assetId: asset.id }); setToast(`已将「${asset.name}」绑定到「${line.text?.slice(0, 18) || line.label}」`); };
+  const bindAsset = (asset, line) => { updateLine(line.id, { assetUrl: asset.url, assetName: asset.name, assetId: asset.id, assetAuto: undefined }); setToast(`已将「${asset.name}」绑定到「${line.text?.slice(0, 18) || line.label}」`); };
   // Unbind keeps the audio file and library entry: only the event's reference
   // is dropped, so rebinding (or deleting the asset later) stays available.
-  const unbindAsset = (line) => { updateLine(line.id, { assetUrl: undefined, assetName: undefined, assetId: undefined }); setToast(`已解除「${line.text?.slice(0, 18) || line.label}」的素材绑定`); };
+  const unbindAsset = (line) => { updateLine(line.id, { assetUrl: undefined, assetName: undefined, assetId: undefined, assetAuto: undefined }); setToast(`已解除「${line.text?.slice(0, 18) || line.label}」的素材绑定`); };
   const uploadAndBind = async (file, line) => {
     const asset = await uploadAsset(file);
     bindAsset(asset, line);
@@ -583,7 +583,7 @@ function App() {
       persistState({
         ...state,
         assets: [asset, ...(state.assets || [])],
-        scenes: scenes.map((scene) => ({ ...scene, status: scene.id === currentScene?.id ? 'draft' : scene.status, lines: scene.lines.map((item) => item.id === line.id ? { ...item, assetUrl: asset.url, assetName: asset.name, assetId: asset.id } : item) })),
+        scenes: scenes.map((scene) => ({ ...scene, status: scene.id === currentScene?.id ? 'draft' : scene.status, lines: scene.lines.map((item) => item.id === line.id ? { ...item, assetUrl: asset.url, assetName: asset.name, assetId: asset.id, assetAuto: undefined } : item) })),
       });
       setToast(`声音素材已生成并绑定：${asset.name}`);
       return true;
@@ -706,6 +706,9 @@ function App() {
       const missing = missingVoiceRoles({ estimate, readiness, config, characters: state.characters || [], scenes, voiceReferences: state.voiceReferences || null });
       if (missing.length) { await blockOnMissingVoices(missing); return; }
       const parts = [`${estimate.sceneCount} 个场景`, plan.linesText];
+      const autoCastText = autoDesignVoiceText(estimate);
+      if (autoCastText) parts.push(autoCastText);
+      if (plan.soundText) parts.push(plan.soundText);
       const cacheText = estimateCacheText(estimate);
       if (cacheText) parts.push(cacheText);
       const cost = isBreeze(config) ? breezeEstimateText(estimate) : estimateCostText(estimate);
@@ -714,13 +717,13 @@ function App() {
       const doubaoFirst = !isBreeze(config) && readDoubaoSwitched() && Boolean(doubaoSwitchConfirm(estimate));
       // 标题只写上限「最多约扣 X 字额度」；「预计缓存命中：未知」这种没数据的行不再出现（estimateCacheText 返回空）。
       if (doubaoFirst) { const copy = doubaoSwitchDialog(estimate); if (!(await openDialog({ type: 'confirm', message: copy.title, detail: `${copy.detail}\n${parts.join(' · ')} · ${cost.main}`, confirmLabel: '用豆包开始' }))) return; }
-      // 0 句要配（precheck pendingLineCount = 0）：主按钮直接是「导出整集」，走整集导出，不再「开始」一遍空的一键成片。
+      // 0 句要配且无待配素材：主按钮直接是「导出整集」，走整集导出，不再「开始」一遍空的一键成片。
       if (!doubaoFirst && plan.nothingPending) {
         if (await openDialog({ type: 'confirm', message: '一键成片', detail: `${parts.join(' · ')} · ${cost.main}`, footer: '台词都已配好，不用再生成，可以直接导出整集。', confirmLabel: '导出整集' })) await exportEpisode();
         return;
       }
       if (doubaoFirst) clearDoubaoSwitched();
-      else if (!(await openDialog({ type: 'confirm', message: '一键成片', detail: `${parts.join(' · ')} · ${cost.main}${llmNote}`, note: cost.note, footer: isBreeze(config) ? '开始后自动执行：拆解 → 用已锁定的参考音色生成 → 体检 → 导出整集。' : '开始后自动执行：拆解 → 配音色 → 生成 → 体检 → 导出整集。', confirmLabel: plan.confirmLabel }))) return;
+      else if (!(await openDialog({ type: 'confirm', message: '一键成片', detail: `${parts.join(' · ')} · ${cost.main}${llmNote}`, note: cost.note, footer: isBreeze(config) ? (autoCastText ? '开始后自动执行：拆解 → 自动设计未锁定角色音色 → 生成对白 → 自动配素材 → 体检 → 导出整集（自动设计的音色可在「角色音色」页随时更换）。' : '开始后自动执行：拆解 → 用已锁定的参考音色生成 → 自动配素材 → 体检 → 导出整集。') : '开始后自动执行：拆解 → 配音色 → 生成 → 自动配素材 → 体检 → 导出整集。', confirmLabel: plan.confirmLabel }))) return;
       await commitPendingSave();
       let started;
       try { started = await api.oneClick(project.id); }

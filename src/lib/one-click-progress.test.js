@@ -11,10 +11,14 @@ test('一键成片按钮：排队中 / 拆解中 N% / 配音中 N% / 正在导�
   assert.equal(oneClickButtonState(task({ progress: 4, message: '拆解 · 正在拆解原文' })).label, '拆解中 4%');
   assert.equal(oneClickButtonState(task({ progress: 37, message: '生成 · 第一场 · 正在处理 3 / 12 句', payload: { completedStages: ['拆解', '音色'] } })).label, '配音中 37%');
   assert.equal(oneClickButtonState(task({ progress: 1, message: '音色 · 检查' })).label, '配音中 1%');
+  assert.equal(oneClickButtonState(task({ progress: 31, message: '音色 · 自动设计 2 / 5：孙悟空' })).label, '选角中 31%');
+  assert.equal(oneClickStage(task({ message: '音色 · 自动设计 1 / 3：唐僧' })), 'casting');
   assert.equal(oneClickButtonState(task({ progress: 0.42, message: '生成 · x' })).label, '配音中 42%');
   assert.equal(oneClickButtonState(task({ progress: 120, message: '生成 · x' })).label, '配音中 99%');
   assert.equal(oneClickButtonState(task({ progress: null, message: '生成 · x' })).label, '配音中');
   assert.equal(oneClickButtonState(task({ progress: 92, message: '导出 · 正在渲染整集' })).label, '正在导出');
+  assert.equal(oneClickButtonState(task({ progress: 78, message: '素材 · 正在匹配声音素材库', payload: { completedStages: ['拆解', '音色', '生成'] } })).label, '配素材 78%');
+  assert.equal(oneClickStage(task({ message: '素材 · AI 生成 1 / 2' })), 'assets');
   assert.equal(oneClickStage(task({ message: '', payload: { completedStages: ['拆解', '音色', '生成', '体检'] } })), 'export');
 });
 

@@ -11,7 +11,7 @@
 // - voiceReferences 由服务端持有：浏览器整份保存项目时不能覆盖它（见 database.js）。
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -193,8 +193,8 @@ export async function healReferenceRegistration(config, reference) {
 export const isBreezeRejection = (error) => error?.code === 'BREEZE_UPSTREAM' && [400, 404, 422].includes(error.upstreamStatus);
 
 // 锁定：wav 已经是单声道 wav。先注册到 Breeze，成功后才写项目——Breeze 不可达
-// 时项目里不会留下一个“锁了但用不了”的参考。
-export async function lockReference(config, { projectId, roleId, wav, transcript, description = '', seed = null, source, durationMs = null }) {
+// 时项目里不会留下一个“锁了但用不了”的参考。auto=true 标记“由一键成片自动设计”。
+export async function lockReference(config, { projectId, roleId, wav, transcript, description = '', seed = null, source, auto = false, durationMs = null }) {
   if (config.provider !== 'breeze') throw new ReferenceError('当前语音引擎不是 Breeze：角色参考音只在 Breeze 引擎下可用', { status: 409, code: 'ENGINE_NOT_BREEZE' });
   return withRoleLock(`${projectId}|${roleId}`, async () => {
     const { project } = requireProjectRole(projectId, roleId);
@@ -202,21 +202,42 @@ export async function lockReference(config, { projectId, roleId, wav, transcript
     const current = project.state.voiceReferences?.[roleId];
     const breezeVoiceId = breezeVoiceIdFor(roleId, audioHash);
     const target = referenceFilePath(audioHash);
-    try { await access(target); } catch { await writeFile(target, wav); }
+    try { await access(target); } catch { await mkdir(runtimePaths.MEDIA_DIR, { recursive: true }); await writeFile(target, wav); }
+    const clearAutoError = (characters = []) => characters.map((character) => (
+      character?.id === roleId && character.voiceAutoError ? { ...character, voiceAutoError: '' } : character
+    ));
     if (current?.audioHash === audioHash) {
       await registerReference(config, current, wav);
+      // 同一段音频由用户手动重新锁定时，清除 auto 标记，表示已由人工确认。
+      if (!auto && current.auto) {
+        const { auto: _dropped, ...manualRef } = current;
+        const fresh = getProject(projectId);
+        updateProject(projectId, { trustedAudio: true, state: { ...fresh.state, characters: clearAutoError(fresh.state.characters), voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: manualRef } } });
+        return { reference: manualRef, unchanged: true };
+      }
       return { reference: current, unchanged: true };
     }
     const reference = {
       referenceId: randomUUID(), audioHash, audioUrl: referenceFileUrl(audioHash), transcript,
       description: String(description || '').slice(0, 500), seed: Number.isSafeInteger(seed) ? seed : null,
-      version: (Number(current?.version) || 0) + 1, breezeVoiceId, source, durationMs, createdAt: Date.now(),
+      version: (Number(current?.version) || 0) + 1, breezeVoiceId, source, ...(auto ? { auto: true } : {}), durationMs, createdAt: Date.now(),
     };
     await registerReference(config, reference, wav);
     const fresh = getProject(projectId);
-    updateProject(projectId, { trustedAudio: true, state: { ...fresh.state, voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: reference } } });
+    updateProject(projectId, { trustedAudio: true, state: { ...fresh.state, characters: clearAutoError(fresh.state.characters), voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: reference } } });
     return { reference, unchanged: false };
   });
+}
+
+// 一键成片自动设计某个角色失败时记录原因，前端角色音色页据此展示「自动设计没成功 · 原因」。
+export function setRoleAutoError(projectId, roleId, reason) {
+  const project = getProject(projectId);
+  if (!project) return;
+  const text = String(reason || '').trim().slice(0, 240);
+  const characters = (project.state.characters || []).map((character) => (
+    character?.id === roleId ? { ...character, voiceAutoError: text } : character
+  ));
+  updateProject(projectId, { trustedAudio: true, state: { ...project.state, characters } });
 }
 
 // 生成时的解析：Breeze 下有参考音的角色 → voiceId 换成注册的 Breeze voice，

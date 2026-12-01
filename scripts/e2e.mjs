@@ -56,8 +56,12 @@ const FAKE_ANALYSIS = {
     { id: '林夏', name: '林夏', role: '主角', gender: '女', age: '青年', description: '测试角色' },
   ],
   scenes: [{
-    title: '第一章 雨夜', location: '待设定', mood: '待导演', synopsis: '测试',
-    lines: [{ type: 'dialogue', speaker: '林夏', speakerId: '林夏', text: '我到了。', subtext: '试探', emotion: '克制', intensity: 40, pace: 90, distance: '近讲' }],
+    title: '第一章 雨夜', location: '夜 / 内 / 客栈', mood: '悬疑压抑', synopsis: '测试',
+    lines: [
+      { type: 'ambient', text: '细雨敲打客栈窗棂' },
+      { type: 'dialogue', speaker: '林夏', speakerId: '林夏', text: '我到了。', subtext: '试探', emotion: '克制', intensity: 40, pace: 90, distance: '近讲' },
+      { type: 'sfx', text: '纸页撕裂' },
+    ],
   }],
 };
 fakeLlm = await new Promise((resolve) => {
@@ -177,7 +181,7 @@ check('text-model scenes written to project', (project.state.scenes?.length || 0
 // wait allows generous iterations: the export stage spawns several ffmpeg
 // passes (per-scene render + loudnorm master).
 const estimate = await call(`/api/projects/${projectId}/one-click-estimate`, { method: 'POST' });
-check('one-click estimate predicts work + cache hits', estimate.status === 200 && estimate.payload.requestCount >= 1 && estimate.payload.provider === 'demo', JSON.stringify(estimate.payload));
+check('one-click estimate predicts work + cache hits + sounds', estimate.status === 200 && estimate.payload.requestCount >= 1 && estimate.payload.provider === 'demo' && estimate.payload.soundEventCount === 2 && estimate.payload.autoBindableSoundCount === 1 && estimate.payload.unmatchedSoundCount === 1, JSON.stringify(estimate.payload));
 const oc = await call(`/api/projects/${projectId}/one-click`, { method: 'POST' });
 check('one-click accepted', oc.status === 202 && Boolean(oc.payload.id), oc.payload.error || '');
 // OV-4: an autosave landing mid-orchestration must be rejected (409) - unless
@@ -190,10 +194,15 @@ for (let i = 0; i < 120 && !['completed', 'failed', 'cancelled'].includes(oneCli
   oneClickTask = (await call(`/api/tasks/${oc.payload.id}`)).payload;
 }
 check('one-click completes end-to-end', oneClickTask.status === 'completed' && Boolean(oneClickTask.result?.url), oneClickTask.error || oneClickTask.message);
-check('one-click result carries attention list', Array.isArray(oneClickTask.result?.attention), JSON.stringify(oneClickTask.result?.attention));
+check('one-click result carries attention list & sound summary', Array.isArray(oneClickTask.result?.attention) && oneClickTask.result?.stages?.includes('素材') && oneClickTask.result?.soundSummary?.boundFromLibrary === 1 && oneClickTask.result?.attention.some((item) => /纸页撕裂/.test(item)), JSON.stringify({ stages: oneClickTask.result?.stages, soundSummary: oneClickTask.result?.soundSummary, attention: oneClickTask.result?.attention }));
+const attributionResp = oneClickTask.result?.attributionUrl ? await fetch(`${BASE}${oneClickTask.result.attributionUrl}`) : null;
+const attributionText = attributionResp?.ok ? await attributionResp.text() : '';
+check('one-click exports attribution sheet listing auto-bound builtin asset', Boolean(attributionResp?.ok) && attributionText.includes('小雨'), oneClickTask.result?.attributionUrl || 'missing attributionUrl');
 const finalProject = (await call(`/api/projects/${projectId}`)).payload;
 check('one-click auto-mapped unmapped voices', Boolean(finalProject.state.voiceMap?.林夏), JSON.stringify(finalProject.state.voiceMap));
 check('one-click generated the missing dialogue', finalProject.state.scenes.some((scene) => scene.lines.some((line) => line.speakerId === '林夏' && line.audioUrl)));
+const boundAmbient = finalProject.state.scenes[0]?.lines?.find((line) => line.type === 'ambient');
+check('one-click auto-bound matching builtin sound asset', Boolean(boundAmbient?.assetUrl) && boundAmbient?.assetId === 'builtin-ambient-rain-light' && boundAmbient?.assetAuto === true, JSON.stringify(boundAmbient));
 
 // 13. saved book imports: chapter texts + import progress live on the server,
 // so re-importing the same book reuses the record and never re-runs imported chapters.

@@ -155,4 +155,10 @@ test('VoiceReference（openapi）→ 界面参考音色：source design|upload�
   assert.equal(voiceFromReference(null), null);
   assert.equal(referenceFromVoice(locked).source, 'design');
   assert.equal(voiceFromReference(referenceFromVoice(locked)).referenceId, 'r1');
+  // 一键成片自动选角（auto: true）在前端显示「自动选角 · 可改」，手动锁定为 false。
+  const autoVoice = voiceFromReference({ referenceId: 'r3', audioHash: 'h3', source: 'design', auto: true, version: 1, audioUrl: '/media/ref-h3.wav', transcript: '测试', createdAt: 0 });
+  assert.equal(autoVoice.auto, true);
+  assert.equal(referenceFromVoice(autoVoice).auto, true);
+  assert.equal(roleVoiceStatus({ voice: autoVoice }, null), '自动选角 · 可改');
+  assert.equal(voiceFromReference({ referenceId: 'r4', audioHash: 'h4', source: 'design', version: 2, audioUrl: '/media/ref-h4.wav', transcript: '测试', createdAt: 0 }).auto, false);
 });

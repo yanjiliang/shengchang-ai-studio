@@ -209,7 +209,10 @@ export function roleVoiceStatus(character, draft) {
     }
     return `生成中 ${ready}/${draft.takes.length}`;
   }
-  if (character?.voice?.referenceId) return character.voice.source === 'uploaded' ? '已锁定 · 上传录音' : '已锁定 · 描述生成';
+  if (character?.voice?.referenceId) {
+    if (character.voice.source === 'uploaded') return '已锁定 · 上传录音';
+    return character.voice.auto ? '自动选角 · 可改' : '已锁定 · 描述生成';
+  }
   if (draft?.takes?.some((take) => take.status === 'ready')) return '试听中';
   return '未设计';
 }
@@ -254,6 +257,7 @@ export function voiceFromReference(reference, cached = null) {
     ...same,
     engine: 'breeze-tts-2', source: kind, referenceId: reference.referenceId, audioHash: reference.audioHash,
     breezeVoiceId: reference.breezeVoiceId || '', refAudioUrl: reference.audioUrl || same.refAudioUrl || '', refTranscript: reference.transcript ?? same.refTranscript ?? '',
+    ...(reference.auto ? { auto: true } : { auto: false }),
     ...(kind === 'uploaded' ? {} : { description: reference.description || same.description || '', seed: reference.seed ?? same.seed ?? null }),
     durationSec: Number.isFinite(reference.durationMs) ? reference.durationMs / 1000 : same.durationSec ?? null,
     lockedAt: reference.createdAt ? new Date(reference.createdAt).toISOString() : same.lockedAt || null,
@@ -264,7 +268,7 @@ export function voiceFromReference(reference, cached = null) {
 // 浏览器状态里的乐观更新：锁定接口已经写了服务端，这里同步一份，等下次读项目时被服务端的覆盖。
 export function referenceFromVoice(voice) {
   if (!voice?.referenceId) return null;
-  return { referenceId: voice.referenceId, audioHash: voice.audioHash, breezeVoiceId: voice.breezeVoiceId || '', audioUrl: voice.refAudioUrl, transcript: voice.refTranscript, description: voice.description || '', seed: voice.seed ?? null, version: voice.version, source: voice.source === 'uploaded' ? 'upload' : 'design', durationMs: Number.isFinite(voice.durationSec) ? Math.round(voice.durationSec * 1000) : null, createdAt: Date.parse(voice.lockedAt) || Date.now() };
+  return { referenceId: voice.referenceId, audioHash: voice.audioHash, breezeVoiceId: voice.breezeVoiceId || '', audioUrl: voice.refAudioUrl, transcript: voice.refTranscript, description: voice.description || '', seed: voice.seed ?? null, version: voice.version, source: voice.source === 'uploaded' ? 'upload' : 'design', ...(voice.auto ? { auto: true } : {}), durationMs: Number.isFinite(voice.durationSec) ? Math.round(voice.durationSec * 1000) : null, createdAt: Date.parse(voice.lockedAt) || Date.now() };
 }
 
 // 锁定接口的 warnings[]（0026 起）：只提示，不拦。REFERENCE_SHORT = 上传录音 5–10 秒。

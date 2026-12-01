@@ -199,10 +199,11 @@ function LockedCard({ character, lines, onReplace, onUnlock }) {
   }, [voice?.referenceId, voice?.lockedAt]);
   return (
     <section className="vd-locked" aria-label="当前参考音色" tabIndex={-1} ref={cardRef}>
-      <div className="vd-locked-head"><LockKeyhole size={15} aria-hidden="true" /><strong>当前参考音色 · 第 {voice.version || 1} 版</strong></div>
+      <div className="vd-locked-head"><LockKeyhole size={15} aria-hidden="true" /><strong>当前参考音色 · 第 {voice.version || 1} 版{voice.auto ? ' · 自动选角' : ''}</strong></div>
+      {voice.auto ? <p className="vd-ai-note" role="status">由一键成片自动设计并锁定，不满意可随时点下方「更换参考音色」。</p> : null}
       {stale ? <p className="stale-note" role="status"><AlertTriangle size={13} aria-hidden="true" />{stale} 句需重渲：这些台词是用旧的参考音色生成的，去「制作中心 · 审听修句」逐句重渲。</p> : null}
       <dl className="vd-facts">
-        <div><dt>来源</dt><dd>{voice.source === 'uploaded' ? '上传录音' : '描述生成'}</dd></div>
+        <div><dt>来源</dt><dd>{voice.source === 'uploaded' ? '上传录音' : voice.auto ? '自动选角（可更换）' : '描述生成'}</dd></div>
         {Number.isFinite(voice.durationSec) ? <div><dt>时长</dt><dd>{voice.durationSec.toFixed(1)} 秒</dd></div> : null}
         {Number.isFinite(voice.f0Hz) ? <div><dt>音高</dt><dd>约 {Math.round(voice.f0Hz)} Hz</dd></div> : null}
         <div><dt>锁定时间</dt><dd>{formatTime(voice.lockedAt)}</dd></div>

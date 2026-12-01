@@ -39,9 +39,31 @@ export function exportOnlyDialogue(scenes = []) {
 export const EXPORT_ONLY_DIALOGUE = '导出只有对白';
 export const EXPORT_ONLY_DIALOGUE_DETAIL = '音效和背景音乐都还没有素材，导出的 mp3 里只有台词。';
 
-// 一键成片预估里 0 句要配（全部已有音频、也不用先拆解）：确认框主按钮改成「导出整集」，直接走整集导出。
+export function autoDesignVoiceText(estimate) {
+  const count = Math.max(0, Number(estimate?.autoDesignVoiceCount) || 0);
+  return count > 0 ? `自动设计 ${count} 个角色音色` : '';
+}
+
+// 一键成片“素材”阶段预计自动配齐的声音事件数（素材库自动匹配 + 已配服务时的 AI 生成）。
+export function pendingSoundCount(estimate) {
+  if (!estimate || typeof estimate !== 'object') return 0;
+  return Math.max(0, Number(estimate.autoBindableSoundCount) || 0) + Math.max(0, Number(estimate.generatableSoundCount) || 0);
+}
+
+export function soundPlanText(estimate) {
+  if (!estimate || typeof estimate !== 'object') return '';
+  const auto = Math.max(0, Number(estimate.autoBindableSoundCount) || 0);
+  const gen = Math.max(0, Number(estimate.generatableSoundCount) || 0);
+  if (auto > 0 && gen > 0) return `自动配 ${auto + gen} 条素材（素材库 ${auto} · AI 生成 ${gen}）`;
+  if (auto > 0) return `自动匹配 ${auto} 条声音素材`;
+  if (gen > 0) return `AI 生成 ${gen} 条声音素材`;
+  return '';
+}
+
+// 一键成片预估里 0 句要配且没有可自动补齐的声音素材（全部就绪、也不用先拆解）：确认框主按钮改成「导出整集」，直接走整集导出。
 export function oneClickNothingPending(estimate) {
   if (!estimate || estimate.needsLlm) return false;
+  if (pendingSoundCount(estimate) > 0) return false;
   return Number(estimate.requestCount) === 0 && estimate.requestCount !== null && estimate.requestCount !== '' && Number(estimate.sceneCount) > 0;
 }
 
@@ -59,17 +81,37 @@ export function pendingFromPrecheck(precheck) {
 
 export const pendingLinesText = ({ pending, redub }) => redub > 0 ? `${pending} 句待生成（其中 ${redub} 句要重配）` : `${pending} 句待生成`;
 export const finishPendingLabel = (pending) => `先配完这 ${pending} 句`;
+export const finishSoundsLabel = (count) => `配齐 ${count} 条素材并导出`;
 export const mixFreshText = (pending) => pending > 0 ? `有 ${pending} 句改过，整集混音不是最新的` : '整集混音是最新的';
 
-// 确认框：pending 为 0 → 「台词都已配好」，主按钮「导出整集」（直接整集导出）；
-// 否则主按钮「先配完这 N 句」= 开始一键成片（服务端按同样的判断重配 / 补配，再体检、导出）。
+// 确认框：pending 为 0 且无待配素材 → 「台词都已配好」，主按钮「导出整集」（直接整集导出）；
+// 若台词已齐但有可自动配齐的素材 → 走一键成片补齐素材再导出；
+// 否则主按钮「先配完这 N 句」= 开始一键成片（服务端按同样的判断重配 / 补配，再配素材、体检、导出）。
 export function oneClickPlan(estimate, precheck) {
+  const pendingSounds = pendingSoundCount(estimate);
+  const soundText = soundPlanText(estimate);
   const fromPrecheck = estimate?.needsLlm ? null : pendingFromPrecheck(precheck);
   if (!fromPrecheck) {
     const nothingPending = oneClickNothingPending(estimate);
     const pending = Math.max(0, Number(estimate?.requestCount) || 0);
-    return { pending, redub: 0, nothingPending, linesText: pendingLinesText({ pending, redub: 0 }), confirmLabel: nothingPending ? '导出整集' : estimate?.needsLlm ? '开始' : finishPendingLabel(pending), source: 'estimate' };
+    const confirmLabel = nothingPending
+      ? '导出整集'
+      : estimate?.needsLlm
+        ? '开始'
+        : pending > 0
+          ? finishPendingLabel(pending)
+          : pendingSounds > 0
+            ? finishSoundsLabel(pendingSounds)
+            : '开始';
+    return { pending, redub: 0, pendingSounds, soundText, nothingPending, linesText: pendingLinesText({ pending, redub: 0 }), confirmLabel, source: 'estimate' };
   }
-  const nothingPending = fromPrecheck.pending === 0 && Number(estimate?.sceneCount) > 0;
-  return { ...fromPrecheck, nothingPending, linesText: pendingLinesText(fromPrecheck), confirmLabel: nothingPending ? '导出整集' : finishPendingLabel(fromPrecheck.pending), source: 'precheck' };
+  const nothingPending = fromPrecheck.pending === 0 && pendingSounds === 0 && Number(estimate?.sceneCount) > 0;
+  const confirmLabel = nothingPending
+    ? '导出整集'
+    : fromPrecheck.pending > 0
+      ? finishPendingLabel(fromPrecheck.pending)
+      : pendingSounds > 0
+        ? finishSoundsLabel(pendingSounds)
+        : '开始';
+  return { ...fromPrecheck, pendingSounds, soundText, nothingPending, linesText: pendingLinesText(fromPrecheck), confirmLabel, source: 'precheck' };
 }

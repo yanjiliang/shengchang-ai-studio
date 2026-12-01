@@ -18,7 +18,7 @@ const { registerProductionRoutes } = await import('./production-routes.js');
 const { LINE_TAKES_MAX, BREEZE_DEFAULT_SEED, pickFreshSeed, usedLineSeeds, acceptLineTake } = await import('./line-takes.js');
 const { applyResultsToProject } = await import('./task-manager.js');
 const { annotateStaleness, voiceReadiness, generationVoiceMap } = await import('./voice-references.js');
-const { oneClickMissingVoiceRoles, presetVoicesFor, runOneClickPipeline } = await import('./one-click.js');
+const { oneClickMissingVoiceRoles, planBreezeAutoCasting, presetVoicesFor, runOneClickPipeline } = await import('./one-click.js');
 const express = (await import('express')).default;
 
 let mock;
@@ -402,15 +402,18 @@ describe('音色就绪 / 一键成片拦截', () => {
     assert.equal((await api('/api/projects/nope/voice-readiness')).status, 404);
   });
 
-  test('非 Breeze：按 voiceMap 判断；一键成片的 missingVoiceRoles 只算预设也分配不到的', () => {
+  test('非 Breeze：按 voiceMap 判断；Breeze 改为自动选角，planBreezeAutoCasting 列出待设计角色', () => {
     const state = getProject(projectId).state;
     const demo = voiceReadiness({ provider: 'demo' }, state);
     assert.equal(demo.requirement, 'voice-map');
     assert.deepEqual(demo.missingRoles.map((role) => role.roleId), ['tangseng', 'bajie']);
     assert.deepEqual(oneClickMissingVoiceRoles({ provider: 'demo' }, state), [], '演示引擎有预设音色，可自动选角');
-    const breeze = oneClickMissingVoiceRoles({ provider: 'breeze' }, state);
-    assert.deepEqual(breeze.map((role) => role.roleId), ['sunwukong', 'bajie']);
-    assert.deepEqual(Object.keys(breeze[0]).sort(), ['hasVoiceDescription', 'lineCount', 'name', 'roleId', 'voiceDescription']);
+    assert.deepEqual(oneClickMissingVoiceRoles({ provider: 'breeze' }, state), [], 'Breeze 支持自动选角，不再在开跑前拦下');
+    const planned = planBreezeAutoCasting({ provider: 'breeze' }, state);
+    assert.deepEqual(planned.map((role) => role.roleId), ['sunwukong', 'bajie']);
+    assert.equal(planned[0].designDescription, '少年男声，嗓音清亮急躁');
+    assert.equal(planned[0].usedFallbackDescription, false);
+    assert.equal(planned[1].usedFallbackDescription, true, '无描述角色使用中性默认描述并标记');
   });
 
   test('Breeze 没有预设音色；生成音色表只含锁定参考音', () => {
@@ -419,17 +422,66 @@ describe('音色就绪 / 一键成片拦截', () => {
     assert.deepEqual(generationVoiceMap({ provider: 'demo' }, getProject(projectId).state), { sunwukong: 'zh_male_demo_preset' });
   });
 
-  test('一键成片管线：Breeze 缺参考音时在 音色 阶段以 VOICE_NOT_READY 停下，且不请求 Breeze', async () => {
-    assert.equal(typeof runOneClickPipeline, 'function');
-    const n = ttsRequests().length;
+  test('一键成片管线：Breeze 为未锁角色自动设计并锁定参考音（不覆盖用户已锁），再走真实 /tts 完成导出', async () => {
+    const designBefore = mock.state.requests.filter((item) => item.path === '/voice_design').length;
+    const ttsBefore = ttsRequests().length;
     const task = createPersistentTask({ kind: 'one-click', projectId, payload: {} });
+    const config = await readConfig();
+    await runOneClickPipeline(task, config, {
+      inspectMedia: async () => ({ scenes: [], projectDurationMs: 0 }),
+      exportTimeline: async () => ({ url: '/media/exports/breeze-auto.mp3', name: 'breeze-auto.mp3', sceneCount: 1, durationMs: 3000 }),
+    });
+    const designCalls = mock.state.requests.slice(designBefore).filter((item) => item.path === '/voice_design');
+    assert.equal(designCalls.length, 2, '只为未锁的 sunwukong 和 bajie 调 /voice_design，不重做已锁的 tangseng');
+    assert.match(designCalls[0].body.instruction, /少年男声，嗓音清亮急躁/);
+    assert.match(designCalls[0].body.instruction, /平静中性的语气/);
+    const after = getProject(projectId);
+    assert.deepEqual(after.state.voiceReferences.tangseng, tangRef, '用户已上传锁定的唐僧参考音绝不被覆盖');
+    assert.equal(after.state.voiceReferences.sunwukong.auto, true);
+    assert.equal(after.state.voiceReferences.sunwukong.source, 'design');
+    assert.equal(after.state.voiceReferences.bajie.auto, true);
+    assert.ok(mock.state.voices.has(after.state.voiceReferences.sunwukong.breezeVoiceId));
+    assert.ok(mock.state.voices.has(after.state.voiceReferences.bajie.breezeVoiceId));
+    const newTts = ttsRequests().slice(ttsBefore);
+    assert.ok(newTts.some((item) => item.body.voiceId === after.state.voiceReferences.sunwukong.breezeVoiceId));
+    assert.ok(newTts.some((item) => item.body.voiceId === after.state.voiceReferences.bajie.breezeVoiceId));
+    const finished = getPersistentTask(task.id);
+    assert.equal(finished.status, 'completed');
+    assert.equal(finished.result.breezeAutoCast.designedCount, 2);
+    assert.equal(finished.result.breezeAutoCast.fallbackCount, 1);
+    assert.ok(finished.result.attention.some((item) => /自动设计并锁定 Breeze 参考音.*孙悟空.*猪八戒/.test(item)), JSON.stringify(finished.result.attention));
+    assert.ok(finished.result.attention.some((item) => /缺少声音描述.*猪八戒/.test(item)), JSON.stringify(finished.result.attention));
+  });
+
+  test('一键成片管线：Breeze 全部角色自动设计失败时仍以 VOICE_NOT_READY 停下并写入 voiceAutoError', async () => {
+    const soloId = createProject({
+      name: '全失败',
+      state: {
+        characters: [{ id: 'wukong', name: '孙悟空', voiceDescription: '少年男声' }],
+        scenes: [{ id: 's1', title: '场', lines: [{ id: 'l1', type: 'dialogue', speaker: '孙悟空', speakerId: 'wukong', text: '吃俺老孙一棒！' }] }],
+        voiceMap: {}, voiceReferences: {}, assets: [],
+      },
+    }).id;
+    mock.state.failNext = { path: '/voice_design', status: 500, text: 'model oom' };
+    const task = createPersistentTask({ kind: 'one-click', projectId: soloId, payload: {} });
     const config = await readConfig();
     await assert.rejects(runOneClickPipeline(task, config, {}), (error) => {
       assert.equal(error.code, 'VOICE_NOT_READY');
       assert.equal(error.status, 409);
-      assert.deepEqual(error.details.missingVoiceRoles.map((role) => role.roleId), ['sunwukong', 'bajie']);
+      assert.equal(error.details.missingVoiceRoles.length, 1);
+      assert.match(error.details.missingVoiceRoles[0].reason, /自动设计没成功/);
       return true;
     });
-    assert.equal(ttsRequests().length, n);
+    assert.equal(getPersistentTask(task.id).payload.completedStages.includes('拆解'), true);
+    assert.equal(getPersistentTask(task.id).payload.completedStages.includes('音色'), false);
+    const char = getProject(soloId).state.characters.find((item) => item.id === 'wukong');
+    assert.match(char.voiceAutoError, /500|model oom/);
+
+    // 手动重新锁定后：清除 voiceAutoError，且不再标 auto: true。
+    const { lockReference } = await import('./voice-references.js');
+    const { toneWav } = await import('./test-support/mock-breeze.js');
+    const manual = await lockReference(config, { projectId: soloId, roleId: 'wukong', wav: toneWav(1.5), transcript: '手动锁定参考句', description: '少年男声', source: 'design' });
+    assert.equal(manual.reference.auto, undefined);
+    assert.equal(getProject(soloId).state.characters.find((item) => item.id === 'wukong').voiceAutoError, '');
   });
 });

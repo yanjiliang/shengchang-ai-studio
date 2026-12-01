@@ -67,3 +67,26 @@ test('N1：待配句数只用 export-precheck 的 pendingLineCount，K = pending
   assert.equal(mixFreshText(0), '整集混音是最新的');
   assert.equal(mixFreshText(3), '有 3 句改过，整集混音不是最新的');
 });
+
+test('素材阶段预估：台词已齐但还有可自动配齐的声音素材时，不走空导出快捷路径', async () => {
+  const { oneClickPlan, pendingSoundCount, soundPlanText } = await import('./one-click.js');
+  const estimate = { sceneCount: 3, requestCount: 0, autoBindableSoundCount: 2, generatableSoundCount: 1 };
+  assert.equal(pendingSoundCount(estimate), 3);
+  assert.equal(soundPlanText(estimate), '自动配 3 条素材（素材库 2 · AI 生成 1）');
+  assert.equal(oneClickNothingPending(estimate), false);
+  const plan = oneClickPlan(estimate, { pendingLineCount: 0, missingAudioLineCount: 0 });
+  assert.equal(plan.nothingPending, false);
+  assert.equal(plan.confirmLabel, '配齐 3 条素材并导出');
+  assert.equal(plan.soundText, '自动配 3 条素材（素材库 2 · AI 生成 1）');
+  // 未匹配且没配 AI 音效服务（auto=0, gen=0, unmatched=1）：没有可自动做的事，直接导出整集。
+  const unmatchOnly = { sceneCount: 3, requestCount: 0, autoBindableSoundCount: 0, generatableSoundCount: 0, unmatchedSoundCount: 1 };
+  assert.equal(oneClickNothingPending(unmatchOnly), true);
+  assert.equal(oneClickPlan(unmatchOnly, { pendingLineCount: 0, missingAudioLineCount: 0 }).confirmLabel, '导出整集');
+  // 还没有场景（且 demo 下 needsLlm=false）时，主按钮应为「开始」而非「配齐 0 条素材并导出」。
+  assert.equal(oneClickPlan({ sceneCount: 0, requestCount: 0, needsLlm: false }, { pendingLineCount: 0, missingAudioLineCount: 0 }).confirmLabel, '开始');
+  assert.equal(soundPlanText({ autoBindableSoundCount: 2, generatableSoundCount: 0 }), '自动匹配 2 条声音素材');
+  assert.equal(soundPlanText({ autoBindableSoundCount: 0, generatableSoundCount: 1 }), 'AI 生成 1 条声音素材');
+  const { autoDesignVoiceText } = await import('./one-click.js');
+  assert.equal(autoDesignVoiceText({ autoDesignVoiceCount: 3 }), '自动设计 3 个角色音色');
+  assert.equal(autoDesignVoiceText({ autoDesignVoiceCount: 0 }), '');
+});

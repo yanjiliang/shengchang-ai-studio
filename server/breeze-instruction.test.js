@@ -10,7 +10,7 @@ import { startMockBreeze } from './test-support/mock-breeze.js';
 const scratch = mkdtempSync(path.join(tmpdir(), 'shengchang-breeze-instruction-test-'));
 process.env.HOME = scratch;
 process.env.SHENGCHANG_RUNTIME_DIR = path.join(scratch, 'runtime');
-const { breezeInstruction, parseInstructionHeader, voiceInstructions, synthesize, BREEZE_INSTRUCTION_MAX_CHARS, BREEZE_INSTRUCTION_VERSION, TTS_INSTRUCTION_VERSION } = await import('./model-adapters.js');
+const { breezeCfgScale, breezeInstruction, parseInstructionHeader, voiceInstructions, synthesize, BREEZE_INSTRUCTION_MAX_CHARS, BREEZE_INSTRUCTION_VERSION, BREEZE_NARRATOR_CFG_SCALE, TTS_INSTRUCTION_VERSION } = await import('./model-adapters.js');
 const { audioContentHash } = await import('./database.js');
 const { sanitizeConfig } = await import('./config-store.js');
 
@@ -125,5 +125,52 @@ describe('对模拟 Breeze', () => {
   test('parseInstructionHeader', () => {
     assert.equal(parseInstructionHeader(Buffer.from('用比较平静的语气说。').toString('base64')), '用比较平静的语气说。');
     assert.equal(parseInstructionHeader(null), null);
+  });
+
+  test('旁白稳定性：不发 subtext、常规叙述走纯克隆、强情绪降 cfg_scale', async () => {
+    mock.state.voices.set('narrator-ref', { id: 'narrator-ref', transcript: '今天天气不错，我们按计划出发吧。' });
+    // 1) 常规叙述（低强度紧张 + 描写他角的潜台词 + pace=88）→ 纯克隆，不发 subtext/emotion/cfg_scale。
+    const calm = { speakerId: 'narrator', voiceId: 'narrator-ref', text: '稚圭瞪大眼睛，像一头受惊的幼鹿。', emotion: '紧张', emotionScale: 0.25, speed: 0.88, subtext: '表现她听见自己被谈价时的惊慌。' };
+    assert.equal(breezeInstruction(calm), '');
+    assert.equal(breezeCfgScale(calm), null);
+    await synthesize(config(), calm);
+    const calmBody = mock.state.requests.at(-1).body;
+    assert.equal(calmBody.instruction, '');
+    assert.equal('subtext' in calmBody, false);
+    assert.equal('emotion' in calmBody, false);
+    assert.equal('emotionScale' in calmBody, false);
+    assert.equal('cfg_scale' in calmBody, false);
+
+    // 2) 中性情绪哪怕高强度也走纯克隆。
+    const neutralHigh = { speakerId: 'narrator', voiceId: 'narrator-ref', text: '山坳里起了薄雾。', emotion: '平稳', emotionScale: 0.7, speed: 0.85, subtext: '交代环境' };
+    assert.equal(breezeInstruction(neutralHigh), '');
+    assert.equal(breezeCfgScale(neutralHigh), null);
+
+    // 3) 非中性且强度 ≥ 40 的戏剧性旁白：只发情绪指令（无 subtext），并附带较低 cfg_scale。
+    const dramatic = { speakerId: 'narrator', voiceId: 'narrator-ref', text: '山径上只剩一僧一马。', emotion: '悲伤', emotionScale: 0.4, speed: 0.85, subtext: '离别的静，为第三场蓄力' };
+    assert.equal(breezeInstruction(dramatic), '用比较悲伤的语气说。');
+    assert.equal(breezeCfgScale(dramatic), BREEZE_NARRATOR_CFG_SCALE);
+    await synthesize(config(), dramatic);
+    const dramaticBody = mock.state.requests.at(-1).body;
+    assert.equal(dramaticBody.instruction, '用比较悲伤的语气说。');
+    assert.equal(dramaticBody.cfg_scale, BREEZE_NARRATOR_CFG_SCALE);
+    assert.equal('subtext' in dramaticBody, false);
+
+    // 4) 极端语速（≤ 0.8 或 ≥ 1.1）保留语速提示与降权 cfg_scale。
+    const verySlow = { speakerId: 'narrator', voiceId: 'narrator-ref', text: '风停了。', emotion: '平实', emotionScale: 0.25, speed: 0.78, subtext: '顿挫' };
+    assert.equal(breezeInstruction(verySlow), '语速稍慢、从容。');
+    assert.equal(breezeCfgScale(verySlow), BREEZE_NARRATOR_CFG_SCALE);
+
+    // 5) 缓存键：改旁白 subtext 或在纯克隆区间内改中性参数不失效；升到强情绪 / 极端语速时换键。
+    const hashConfig = { provider: 'breeze', breezeEndpoint: 'http://127.0.0.1:8000', audioFormat: 'wav', sampleRate: 24000 };
+    const baseKey = audioContentHash(hashConfig, calm);
+    assert.equal(audioContentHash(hashConfig, { ...calm, subtext: '完全不同的描写' }), baseKey);
+    assert.equal(audioContentHash(hashConfig, { ...calm, emotion: '平稳', emotionScale: 0.3, speed: 0.9 }), baseKey);
+    assert.equal(audioContentHash(hashConfig, { ...calm, emotionOff: true }), baseKey);
+    assert.notEqual(audioContentHash(hashConfig, { ...calm, emotion: '悲伤', emotionScale: 0.4 }), baseKey);
+    assert.notEqual(audioContentHash(hashConfig, { ...calm, speed: 0.78 }), baseKey);
+    // 豆包旁白不受 Breeze 规则影响：改 subtext 仍换键。
+    const doubaoConfig = { provider: 'volcengine-api-key', endpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional', resourceId: 'seed-tts-2.0', audioFormat: 'mp3', sampleRate: 24000 };
+    assert.notEqual(audioContentHash(doubaoConfig, calm), audioContentHash(doubaoConfig, { ...calm, subtext: '完全不同的描写' }));
   });
 });

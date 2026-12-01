@@ -162,3 +162,27 @@ test('VoiceReference（openapi）→ 界面参考音色：source design|upload�
   assert.equal(roleVoiceStatus({ voice: autoVoice }, null), '自动选角 · 可改');
   assert.equal(voiceFromReference({ referenceId: 'r4', audioHash: 'h4', source: 'design', version: 2, audioUrl: '/media/ref-h4.wav', transcript: '测试', createdAt: 0 }).auto, false);
 });
+
+test('参考文本挑选与短参考音（< 4 秒）漂移提示', async () => {
+  const { BREEZE_FALLBACK_TRANSCRIPT, isShortReferenceDuration, lockedVoice, pickReferenceTranscript, referenceWarningTexts, shortReferenceWarning } = await import('./voice-design.js');
+  // 跳过过短首句，优先挑 24–60 字长句；其次 18–60 字；过短时拼接；仍不足则用标准中性句兜底。
+  assert.equal(
+    pickReferenceTranscript([{ text: '二月二，龙抬头。' }, { text: '以后无事的时候，你可以多来这里旁听。' }, { text: '山坳里起了薄雾，师父且在松树下歇息片刻，老孙去南山摘些鲜果来。' }]),
+    '山坳里起了薄雾，师父且在松树下歇息片刻，老孙去南山摘些鲜果来。',
+  );
+  assert.equal(pickReferenceTranscript([{ text: '嗯。' }]), BREEZE_FALLBACK_TRANSCRIPT);
+  assert.equal(pickReferenceTranscript([]), BREEZE_FALLBACK_TRANSCRIPT);
+
+  assert.equal(isShortReferenceDuration(1.92), true);
+  assert.equal(isShortReferenceDuration(3.99), true);
+  assert.equal(isShortReferenceDuration(4), false);
+  assert.equal(isShortReferenceDuration(null), false);
+  assert.match(shortReferenceWarning(1.92, { context: 'locked' }), /1\.9 秒.*短于 4 秒.*漂移/);
+  assert.match(shortReferenceWarning(2.5, { context: 'take' }), /2\.5 秒.*短于 4 秒.*漂移/);
+  assert.equal(shortReferenceWarning(5.5), '');
+
+  const fromDurationMs = lockedVoice({ result: { referenceId: 'r5', audioHash: 'h5', source: 'design', durationMs: 6200 }, draft: { description: '低沉' } });
+  assert.equal(fromDurationMs.durationSec, 6.2);
+  assert.match(referenceWarningTexts([{ code: 'REFERENCE_SHORT', durationMs: 1920 }])[0], /1\.9 秒.*短于 4 秒.*漂移/);
+  assert.match(referenceWarningTexts([{ code: 'REFERENCE_SHORT', durationMs: 6000, recommendedMinSeconds: 10, recommendedMaxSeconds: 30 }])[0], /6\.0 秒.*10 到 30 秒/);
+});

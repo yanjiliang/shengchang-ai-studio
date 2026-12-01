@@ -189,6 +189,10 @@ describe('锁定参考音', () => {
     assert.equal(stored.version, 1);
     assert.equal(stored.seed, take.seed);
     assert.equal(stored.description, '青年男声，慈悲');
+    assert.ok(Number.isFinite(take.durationSec) && take.durationSec > 0, '设计试听事件带实际时长 durationSec');
+    assert.ok(Number.isFinite(locked.body.durationMs) && locked.body.durationMs > 0, '锁定响应带 durationMs');
+    assert.equal(locked.body.warnings.length, 1, '短于 4 秒的设计参考音返回 REFERENCE_SHORT 警告');
+    assert.equal(locked.body.warnings[0].code, 'REFERENCE_SHORT');
     const file = path.join(runtimePaths.MEDIA_DIR, path.basename(stored.audioUrl));
     const probe = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=channels,sample_rate,codec_name', '-of', 'json', file]).toString()).streams[0];
     assert.deepEqual([probe.codec_name, probe.channels, Number(probe.sample_rate)], ['pcm_s16le', 1, 24000]);
@@ -197,6 +201,18 @@ describe('锁定参考音', () => {
     assert.equal(again.body.unchanged, true);
     assert.equal(again.body.referenceId, locked.body.referenceId);
     assert.equal(getProject(projectId).state.voiceReferences.tangseng.version, 1);
+  });
+
+  test('描述生成 ≥ 4 秒：锁定响应 warnings 为空', async () => {
+    mock.state.clipSeconds = 5.2;
+    const created = await postJson(roleUrl('白龙马', '/voice-design/takes'), { description: '青年男声，沉稳', testLines: ['山坳里起了薄雾，师父且在松树下歇息片刻，老孙去南山摘些鲜果来。'], count: 1 });
+    const task = await waitForTask(created.body.jobId);
+    const take = task.result.takes[0];
+    assert.ok(take.durationSec >= 5);
+    const locked = await postJson(roleUrl('白龙马', '/voice-reference'), { takeId: take.takeId });
+    assert.equal(locked.status, 201, JSON.stringify(locked.body));
+    assert.deepEqual(locked.body.warnings, []);
+    assert.ok(locked.body.durationMs >= 5000);
   });
 
   test('试听不属于该角色 / 不存在 / 伪造 id：404 TAKE_NOT_FOUND', async () => {

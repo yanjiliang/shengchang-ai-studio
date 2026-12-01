@@ -1,7 +1,9 @@
 // 角色声音设计（本地 Breeze-TTS-2）的纯逻辑：试听任务状态、排队文案、取消、
 // 上传检查、锁定影响、需重渲判定。
+import { BREEZE_FALLBACK_TRANSCRIPT, REFERENCE_STABLE_MIN_SECONDS, pickReferenceTranscript } from '../../shared/reference-transcript.mjs';
 import { SECONDS_PER_CHAR, BREEZE_RATIO, formatSeconds } from './engine.js';
 
+export { BREEZE_FALLBACK_TRANSCRIPT, REFERENCE_STABLE_MIN_SECONDS, pickReferenceTranscript };
 export const TAKE_COUNT = 3;
 export const NEUTRAL_SUFFIX = '这段话用正常语速、平静中性的语气说，不带情绪。';
 export const UPLOAD_MIN_SEC = 5; // 硬下限（服务端同）
@@ -240,7 +242,7 @@ export function lockedVoice({ result, take, draft, previous, transcript, source 
     refAudioUrl: result.audioUrl || take?.audioUrl || '',
     refTranscript: result.transcript ?? transcript ?? draft?.referenceText ?? '',
     ...(kind === 'uploaded' ? {} : { description: draft?.description || '', seed: take?.seed ?? result.seed ?? null }),
-    durationSec: result.durationSec ?? take?.durationSec ?? null,
+    durationSec: result.durationSec ?? (Number.isFinite(result.durationMs) ? result.durationMs / 1000 : null) ?? take?.durationSec ?? null,
     f0Hz: result.f0Hz ?? take?.f0Hz ?? null,
     lockedAt: new Date().toISOString(),
     version: Number.isInteger(result.version) ? result.version : (previous?.version || 0) + 1,
@@ -271,11 +273,27 @@ export function referenceFromVoice(voice) {
   return { referenceId: voice.referenceId, audioHash: voice.audioHash, breezeVoiceId: voice.breezeVoiceId || '', audioUrl: voice.refAudioUrl, transcript: voice.refTranscript, description: voice.description || '', seed: voice.seed ?? null, version: voice.version, source: voice.source === 'uploaded' ? 'upload' : 'design', ...(voice.auto ? { auto: true } : {}), durationMs: Number.isFinite(voice.durationSec) ? Math.round(voice.durationSec * 1000) : null, createdAt: Date.parse(voice.lockedAt) || Date.now() };
 }
 
-// 锁定接口的 warnings[]（0026 起）：只提示，不拦。REFERENCE_SHORT = 上传录音 5–10 秒。
+// 参考音频 < 4 秒时，Breeze 零样本克隆容易在长句或情绪变化时声线漂移。
+export function isShortReferenceDuration(durationSec) {
+  return Number.isFinite(durationSec) && durationSec > 0 && durationSec < REFERENCE_STABLE_MIN_SECONDS;
+}
+
+export function shortReferenceWarning(durationSec, { context = 'locked' } = {}) {
+  if (!isShortReferenceDuration(durationSec)) return '';
+  if (context === 'take') {
+    return `这段试听仅 ${durationSec.toFixed(1)} 秒（短于 ${REFERENCE_STABLE_MIN_SECONDS} 秒），锁定后声纹容易漂移，建议重新生成或上传更长录音`;
+  }
+  return `当前参考音仅 ${durationSec.toFixed(1)} 秒（短于 ${REFERENCE_STABLE_MIN_SECONDS} 秒），克隆时声纹容易漂移，建议更换为 5–15 秒的参考音`;
+}
+
+// 锁定接口的 warnings[]（0026 起）：只提示，不拦。REFERENCE_SHORT = 上传录音 5–10 秒，或描述生成 < 4 秒。
 export function referenceWarningTexts(warnings = []) {
   return (Array.isArray(warnings) ? warnings : []).map((warning) => {
     if (warning?.code === 'REFERENCE_SHORT') {
       const seconds = Number(warning.durationMs) / 1000;
+      if (Number.isFinite(seconds) && seconds > 0 && seconds < REFERENCE_STABLE_MIN_SECONDS) {
+        return `参考音偏短（${seconds.toFixed(1)} 秒，短于 ${REFERENCE_STABLE_MIN_SECONDS} 秒），已经锁定；声纹容易漂移，建议换一段 5–15 秒的参考音`;
+      }
       const min = warning.recommendedMinSeconds || UPLOAD_SUGGEST_MIN_SEC; const max = warning.recommendedMaxSeconds || 30;
       return `录音偏短${Number.isFinite(seconds) && seconds > 0 ? `（${seconds.toFixed(1)} 秒）` : ''}，已经锁定；${min} 到 ${max} 秒的录音音色会更稳`;
     }

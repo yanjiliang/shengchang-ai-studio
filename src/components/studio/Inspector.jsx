@@ -93,7 +93,7 @@ export function Inspector({ line, characters = [], voiceMap = {}, provider, conf
           <section className={`inspector-section ${noEmotion ? 'is-muted' : ''}`}>
             <div className="section-caption">说话意图</div>
             <textarea className="intent-editor" rows="4" value={line.subtext || ''} placeholder="具体可演的心理动机或发声状态，如：明面客套，实则试探底牌" onChange={(event) => onUpdate({ subtext: event.target.value })} />
-            {noEmotion ? <small className="muted-note">{NO_SUBTEXT_NOTE}</small> : null}
+            {noEmotion ? <small className="muted-note">{NO_SUBTEXT_NOTE}</small> : provider === 'breeze' && currentSpeakerId === 'narrator' ? <small className="muted-note">Breeze 旁白不发送说话意图以防声线漂移；常规叙述自动走纯克隆，非中性情绪且强度 ≥ 40 时轻度引导。</small> : null}
           </section>
           <section className="inspector-section">
             <div className="section-caption">情绪与力度</div>

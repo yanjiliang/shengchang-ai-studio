@@ -590,7 +590,7 @@ components:
       type: string
       description: 响应 warnings[] 里的代码（请求成功，只是提示）
       enum:
-        - REFERENCE_SHORT          # 上传参考音 5–10 秒，短于推荐的 10–30 秒
+        - REFERENCE_SHORT          # 上传参考音 5–10 秒（短于推荐的 10–30 秒），或描述生成参考音 < 4 秒
     Error:
       type: object
       required: [error]

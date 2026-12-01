@@ -26,6 +26,7 @@ import { ensureBuiltinAssets, listBuiltinAssets } from './builtin-assets.js';
 import { voiceDirectability } from './directable-voices.js';
 import { mergeAnalyzedCharacters, normalizeAge, normalizeGender } from './character-meta.js';
 import { buildGenerationRequests } from '../shared/generation-requests.mjs';
+import { BREEZE_FALLBACK_TRANSCRIPT, pickReferenceTranscript } from '../shared/reference-transcript.mjs';
 import { getPersistentTask, getProject, updatePersistentTask, updateProject } from './database.js';
 import { exportProjectTimeline, inspectProjectMedia, runtimePaths } from './media-store.js';
 import { validateSoundConfig } from './model-adapters.js';
@@ -212,7 +213,7 @@ export function planCasting(characters, voiceMap, provider, resourceId, { scenes
 }
 
 export const BREEZE_NEUTRAL_SUFFIX = '这段话用正常语速、平静中性的语气说，不带情绪。';
-export const BREEZE_FALLBACK_TRANSCRIPT = '今天天气不错，我们按计划出发吧，路上的事情边走边商量，不用太着急。';
+export { BREEZE_FALLBACK_TRANSCRIPT };
 const BREEZE_GENDER_LABEL = { 男: '男声', 女: '女声' };
 const BREEZE_AGE_LABEL = { 儿童: '童声', 少年: '少年', 青年: '青年', 中年: '中年', 老年: '老年' };
 const BREEZE_NARRATOR_DESCRIPTION = '中性偏成熟声线，中低音区，沉稳清晰，语速平缓，吐字自然';
@@ -241,33 +242,12 @@ export function breezeAutoVoiceDescription(character = {}) {
   return { description: clean, instruction, usedFallback };
 }
 
-// 为 Breeze 自动选角挑一句适合克隆的参考文本：
-// 优先从该角色的台词里选 18–60 字的自然句子（约 5–15 秒，音色克隆最稳且耗时可控）；
-// 单句过短时拼接两三句；依然过短（如角色只有一句“嗯。”）则改用标准中性参考句。
+// 为 Breeze 自动选角挑一句适合克隆的参考文本：复用 shared/reference-transcript.mjs
+// （优先 24–60 / 18–60 字自然句子，过短拼接，仍不足则用标准中性句兜底）。
 export function pickAutoReferenceTranscript(roleId, scenes = []) {
-  const texts = (scenes || [])
-    .flatMap((scene) => (scene.lines || []).filter((line) => line.type === 'dialogue' && line.speakerId === roleId))
-    .map((line) => String(line.text || '').replace(/\s+/g, ' ').trim())
-    .filter(Boolean);
-  const sweet = texts.find((text) => [...text].length >= 18 && [...text].length <= 60);
-  if (sweet) return sweet;
-  const longer = texts.find((text) => [...text].length >= 18 && [...text].length <= 120);
-  if (longer) return longer;
-  const veryLong = texts.find((text) => [...text].length > 120);
-  if (veryLong) {
-    const sliced = [...veryLong].slice(0, 60).join('');
-    const stop = Math.max(sliced.lastIndexOf('。'), sliced.lastIndexOf('！'), sliced.lastIndexOf('？'));
-    return stop >= 18 ? sliced.slice(0, stop + 1) : sliced;
-  }
-  let combined = '';
-  for (const text of texts) {
-    const candidate = combined ? `${combined} ${text}` : text;
-    if ([...candidate].length > 65) break;
-    combined = candidate;
-    if ([...combined].length >= 18) break;
-  }
-  if ([...combined].length >= 15) return combined;
-  return BREEZE_FALLBACK_TRANSCRIPT;
+  const lines = (scenes || [])
+    .flatMap((scene) => (scene.lines || []).filter((line) => line.type === 'dialogue' && line.speakerId === roleId));
+  return pickReferenceTranscript(lines);
 }
 
 // 规划 Breeze 模式下「音色」阶段需要自动设计并锁定的角色：

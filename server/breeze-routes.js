@@ -6,6 +6,7 @@
 // rule 指出上传校验里具体哪条规则没过。
 import { readFile } from 'node:fs/promises';
 import express from 'express';
+import { REFERENCE_STABLE_MIN_SECONDS } from '../shared/reference-transcript.mjs';
 import { readConfig } from './config-store.js';
 import { breezeHealth, BreezeError } from './breeze.js';
 import { enqueueVoiceDesign } from './task-manager.js';
@@ -97,10 +98,13 @@ export function registerBreezeRoutes(app) {
         if (!takeId) throw new ReferenceError('需要 JSON { takeId } 或 multipart { file, transcript }', { code: 'REFERENCE_INPUT_REQUIRED', rule: 'body' });
         const take = await findTake(projectId, roleId, takeId);
         const { wav, durationMs } = await transcodeToMonoWav(await readFile(take.file), { enforceDuration: false });
+        if (Number.isFinite(durationMs) && durationMs > 0 && durationMs < REFERENCE_STABLE_MIN_SECONDS * 1000) {
+          warnings = [{ code: 'REFERENCE_SHORT', message: `参考音频 ${(durationMs / 1000).toFixed(1)} 秒，短于稳定克隆建议的 ${REFERENCE_STABLE_MIN_SECONDS} 秒，声纹可能漂移`, durationMs, recommendedMinSeconds: REFERENCE_STABLE_MIN_SECONDS, recommendedMaxSeconds: 15 }];
+        }
         locked = await lockReference(config, { projectId, roleId, wav, transcript: take.transcript, description: take.description, seed: take.take.seed, source: 'design', durationMs });
       }
       const { reference, unchanged } = locked;
-      response.status(unchanged ? 200 : 201).json({ referenceId: reference.referenceId, audioHash: reference.audioHash, source: reference.source, version: reference.version, breezeVoiceId: reference.breezeVoiceId, audioUrl: reference.audioUrl, transcript: reference.transcript, unchanged, warnings });
+      response.status(unchanged ? 200 : 201).json({ referenceId: reference.referenceId, audioHash: reference.audioHash, source: reference.source, version: reference.version, breezeVoiceId: reference.breezeVoiceId, audioUrl: reference.audioUrl, transcript: reference.transcript, durationMs: reference.durationMs ?? null, unchanged, warnings });
     } catch (error) { sendError(response, error, next); }
   });
 

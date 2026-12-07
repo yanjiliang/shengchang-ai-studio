@@ -4,8 +4,10 @@ import { readConfig } from './config-store.js';
 import { getProject, listPersistentTasks } from './database.js';
 import { resolveProjectTimeline } from './media-store.js';
 import { sendError } from './breeze-routes.js';
+import { mergeCharactersInProject } from './character-merge.js';
 import { acceptLineTake, listLineTakes } from './line-takes.js';
 import { applyResultsToProject, cancelTask, enqueueLineTake, getTask, taskWithQueuePosition, waitForTaskToSettle } from './task-manager.js';
+import { analyzeAndSaveProjectDrift } from './voice-drift.js';
 import { annotateStaleness, exportPrecheck, staleLineCount, voiceReadiness } from './voice-references.js';
 
 const httpError = (status, code, message, details) => Object.assign(new Error(message), { status, code, ...(details ? { details } : {}) });
@@ -106,6 +108,51 @@ export function registerProductionRoutes(app) {
       const project = getProject(request.params.projectId);
       if (!project) throw httpError(404, 'PROJECT_NOT_FOUND', '项目不存在');
       response.json(voiceReadiness(await readConfig(), project.state));
+    } catch (error) { sendError(response, error, next); }
+  });
+
+  // 合并重复角色：把 sourceRoleId 的台词原子迁入 targetRoleId。
+  app.post('/api/projects/:projectId/characters/merge', async (request, response, next) => {
+    try {
+      const body = request.body || {};
+      const outcome = mergeCharactersInProject(request.params.projectId, {
+        sourceRoleId: body.sourceRoleId,
+        targetRoleId: body.targetRoleId,
+        keepVoice: body.keepVoice,
+      });
+      const config = await readConfig();
+      response.json({
+        project: annotateStaleness(config, outcome.project),
+        mergedLineCount: outcome.mergedLineCount,
+        affectedSceneCount: outcome.affectedSceneCount,
+        sourceRoleId: outcome.sourceRoleId,
+        targetRoleId: outcome.targetRoleId,
+        sourceName: outcome.sourceName,
+        targetName: outcome.targetName,
+        keepVoice: outcome.keepVoice,
+      });
+    } catch (error) { sendError(response, error, next); }
+  });
+
+  // 声纹偏离复检：对当前作品已生成对白执行 MFCC+F0 留一法（含参考音锚定）复检并写回每句 voiceDrift。
+  app.post('/api/projects/:projectId/voice-drift/check', async (request, response, next) => {
+    try {
+      const project = getProject(request.params.projectId);
+      if (!project) throw httpError(404, 'PROJECT_NOT_FOUND', '项目不存在');
+      const sceneId = typeof request.body?.sceneId === 'string' && request.body.sceneId ? request.body.sceneId : null;
+      if (sceneId && !(project.state.scenes || []).some((scene) => scene.id === sceneId)) throw httpError(404, 'SCENE_NOT_FOUND', '场景不存在');
+      const config = await readConfig();
+      const outcome = await analyzeAndSaveProjectDrift(project.id, config, { sceneId });
+      response.json({
+        projectId: project.id,
+        method: outcome.method,
+        checkedLineCount: outcome.checkedLineCount,
+        flaggedLineCount: outcome.flaggedLineCount,
+        insufficientLineCount: outcome.insufficientLineCount,
+        skippedLineCount: outcome.skippedLineCount,
+        roles: outcome.roles,
+        project: annotateStaleness(config, outcome.project),
+      });
     } catch (error) { sendError(response, error, next); }
   });
 }

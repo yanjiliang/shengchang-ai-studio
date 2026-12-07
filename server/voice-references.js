@@ -56,8 +56,22 @@ export function referenceFileUrl(audioHash) {
   return `/media/ref-${audioHash}.wav`;
 }
 
-function referenceFilePath(audioHash) {
+export function referenceFilePath(audioHash) {
   return path.join(runtimePaths.MEDIA_DIR, path.basename(referenceFileUrl(audioHash)));
+}
+
+export const VOICE_REFERENCE_HISTORY_MAX = 10;
+
+export function pushReferenceHistory(existing = [], previous = null, activeReferenceId = '') {
+  const list = [];
+  const seen = new Set(activeReferenceId ? [activeReferenceId] : []);
+  for (const item of [previous, ...(Array.isArray(existing) ? existing : [])]) {
+    if (!item?.referenceId || seen.has(item.referenceId)) continue;
+    seen.add(item.referenceId);
+    list.push(item);
+    if (list.length >= VOICE_REFERENCE_HISTORY_MAX) break;
+  }
+  return list;
 }
 
 export function findRole(project, roleId) {
@@ -194,7 +208,7 @@ export const isBreezeRejection = (error) => error?.code === 'BREEZE_UPSTREAM' &&
 
 // 锁定：wav 已经是单声道 wav。先注册到 Breeze，成功后才写项目——Breeze 不可达
 // 时项目里不会留下一个“锁了但用不了”的参考。auto=true 标记“由一键成片自动设计”。
-export async function lockReference(config, { projectId, roleId, wav, transcript, description = '', seed = null, source, auto = false, durationMs = null }) {
+export async function lockReference(config, { projectId, roleId, wav, transcript, description = '', seed = null, source, auto = false, durationMs = null, f0Hz = null, libraryVoiceId = '' }) {
   if (config.provider !== 'breeze') throw new ReferenceError('当前语音引擎不是 Breeze：角色参考音只在 Breeze 引擎下可用', { status: 409, code: 'ENGINE_NOT_BREEZE' });
   return withRoleLock(`${projectId}|${roleId}`, async () => {
     const { project } = requireProjectRole(projectId, roleId);
@@ -208,25 +222,129 @@ export async function lockReference(config, { projectId, roleId, wav, transcript
     ));
     if (current?.audioHash === audioHash) {
       await registerReference(config, current, wav);
+      const needsF0 = Number.isFinite(f0Hz) && !Number.isFinite(current.f0Hz);
       // 同一段音频由用户手动重新锁定时，清除 auto 标记，表示已由人工确认。
-      if (!auto && current.auto) {
-        const { auto: _dropped, ...manualRef } = current;
+      if ((!auto && current.auto) || needsF0) {
+        const nextRef = { ...current, ...(needsF0 ? { f0Hz: Math.round(f0Hz * 10) / 10 } : {}) };
+        if (!auto && nextRef.auto) delete nextRef.auto;
         const fresh = getProject(projectId);
-        updateProject(projectId, { trustedAudio: true, state: { ...fresh.state, characters: clearAutoError(fresh.state.characters), voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: manualRef } } });
-        return { reference: manualRef, unchanged: true };
+        updateProject(projectId, { trustedAudio: true, state: { ...fresh.state, characters: clearAutoError(fresh.state.characters), voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: nextRef } } });
+        return { reference: nextRef, unchanged: true };
       }
       return { reference: current, unchanged: true };
     }
+    const existingHistory = project.state.voiceReferenceHistory?.[roleId] || [];
+    const maxVersion = Math.max(Number(current?.version) || 0, ...existingHistory.map((item) => Number(item?.version) || 0));
     const reference = {
       referenceId: randomUUID(), audioHash, audioUrl: referenceFileUrl(audioHash), transcript,
       description: String(description || '').slice(0, 500), seed: Number.isSafeInteger(seed) ? seed : null,
-      version: (Number(current?.version) || 0) + 1, breezeVoiceId, source, ...(auto ? { auto: true } : {}), durationMs, createdAt: Date.now(),
+      version: maxVersion + 1, breezeVoiceId, source, ...(auto ? { auto: true } : {}), durationMs,
+      ...(Number.isFinite(f0Hz) ? { f0Hz: Math.round(f0Hz * 10) / 10 } : {}),
+      ...(libraryVoiceId ? { libraryVoiceId: String(libraryVoiceId) } : {}),
+      createdAt: Date.now(),
     };
     await registerReference(config, reference, wav);
     const fresh = getProject(projectId);
-    updateProject(projectId, { trustedAudio: true, state: { ...fresh.state, characters: clearAutoError(fresh.state.characters), voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: reference } } });
+    const prevRef = fresh.state.voiceReferences?.[roleId] || current || null;
+    const nextHistory = pushReferenceHistory(fresh.state.voiceReferenceHistory?.[roleId], prevRef, reference.referenceId);
+    updateProject(projectId, {
+      trustedAudio: true,
+      state: {
+        ...fresh.state,
+        characters: clearAutoError(fresh.state.characters),
+        voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: reference },
+        voiceReferenceHistory: { ...(fresh.state.voiceReferenceHistory || {}), [roleId]: nextHistory },
+      },
+    });
     return { reference, unchanged: false };
   });
+}
+
+// 解除锁定：把当前参考音归档到历史记录（磁盘 ref-<hash>.wav 保留），便于随时换回。
+export function unlockReference(projectId, roleId) {
+  return withRoleLock(`${projectId}|${roleId}`, async () => {
+    const { project } = requireProjectRole(projectId, roleId);
+    const current = project.state.voiceReferences?.[roleId];
+    if (!current) throw new ReferenceError('该角色还没有锁定参考音', { status: 404, code: 'REFERENCE_NOT_FOUND' });
+    const fresh = getProject(projectId);
+    const latestCurrent = fresh.state.voiceReferences?.[roleId] || current;
+    const voiceReferences = { ...(fresh.state.voiceReferences || {}) };
+    delete voiceReferences[roleId];
+    const nextHistory = pushReferenceHistory(fresh.state.voiceReferenceHistory?.[roleId], latestCurrent);
+    updateProject(projectId, {
+      trustedAudio: true,
+      state: {
+        ...fresh.state,
+        voiceReferences,
+        voiceReferenceHistory: { ...(fresh.state.voiceReferenceHistory || {}), [roleId]: nextHistory },
+      },
+    });
+    return { unlocked: true, previous: latestCurrent, history: nextHistory };
+  });
+}
+
+export function listReferenceHistory(projectId, roleId) {
+  const { project } = requireProjectRole(projectId, roleId);
+  return {
+    current: project.state.voiceReferences?.[roleId] || null,
+    history: project.state.voiceReferenceHistory?.[roleId] || [],
+  };
+}
+
+// 换回历史版本：按 referenceId 在历史（或当前）中找到对应版本，重新注册到 Breeze 并设为当前。
+export function relockReference(config, { projectId, roleId, referenceId }) {
+  if (config.provider !== 'breeze') throw new ReferenceError('当前语音引擎不是 Breeze：角色参考音只在 Breeze 引擎下可用', { status: 409, code: 'ENGINE_NOT_BREEZE' });
+  const wantedId = String(referenceId || '').trim();
+  if (!wantedId) throw new ReferenceError('缺少 referenceId', { status: 400, code: 'REFERENCE_INVALID' });
+  return withRoleLock(`${projectId}|${roleId}`, async () => {
+    const { project } = requireProjectRole(projectId, roleId);
+    const current = project.state.voiceReferences?.[roleId] || null;
+    const history = project.state.voiceReferenceHistory?.[roleId] || [];
+    const target = current?.referenceId === wantedId ? current : history.find((item) => item?.referenceId === wantedId);
+    if (!target) throw new ReferenceError('找不到指定的历史参考音版本', { status: 404, code: 'REFERENCE_HISTORY_NOT_FOUND' });
+    const file = referenceFilePath(target.audioHash);
+    let wav;
+    try { wav = await readFile(file); } catch {
+      throw new ReferenceError(`历史参考音频文件已丢失（${target.audioUrl}），无法换回该版本`, { status: 409, code: 'REFERENCE_FILE_MISSING' });
+    }
+    const { auto: _dropped, ...cleanTarget } = target;
+    const restored = { ...cleanTarget, breezeVoiceId: target.breezeVoiceId || breezeVoiceIdFor(roleId, target.audioHash), createdAt: Date.now() };
+    await registerReference(config, restored, wav);
+    const fresh = getProject(projectId);
+    const prevRef = fresh.state.voiceReferences?.[roleId] || null;
+    const nextHistory = pushReferenceHistory(
+      fresh.state.voiceReferenceHistory?.[roleId],
+      prevRef?.referenceId && prevRef.referenceId !== restored.referenceId ? prevRef : null,
+      restored.referenceId,
+    );
+    const characters = (fresh.state.characters || []).map((character) => (
+      character?.id === roleId && character.voiceAutoError ? { ...character, voiceAutoError: '' } : character
+    ));
+    updateProject(projectId, {
+      trustedAudio: true,
+      state: {
+        ...fresh.state,
+        characters,
+        voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: restored },
+        voiceReferenceHistory: { ...(fresh.state.voiceReferenceHistory || {}), [roleId]: nextHistory },
+      },
+    });
+    return { reference: restored, unchanged: current?.referenceId === restored.referenceId, history: nextHistory };
+  });
+}
+
+// 补充参考音的基频估计（f0Hz）：纯本地元数据回写，不重复向 Breeze 注册。
+export function setReferencePitch(projectId, roleId, referenceId, f0Hz) {
+  if (!Number.isFinite(f0Hz)) return null;
+  const fresh = getProject(projectId);
+  const current = fresh?.state?.voiceReferences?.[roleId];
+  if (!current || current.referenceId !== referenceId) return current || null;
+  const updated = { ...current, f0Hz: Math.round(f0Hz * 10) / 10 };
+  updateProject(projectId, {
+    trustedAudio: true,
+    state: { ...fresh.state, voiceReferences: { ...(fresh.state.voiceReferences || {}), [roleId]: updated } },
+  });
+  return updated;
 }
 
 // 一键成片自动设计某个角色失败时记录原因，前端角色音色页据此展示「自动设计没成功 · 原因」。

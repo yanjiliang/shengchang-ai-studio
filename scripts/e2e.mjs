@@ -236,6 +236,17 @@ check('book sourceText accumulates chapters', bookProjectState.sourceText.includ
 const deletedBook = await call(`/api/book-imports/${bookId}`, { method: 'DELETE' });
 check('book import record can be deleted', deletedBook.status === 200);
 
+// 13b. voice-consistency endpoints: voice-drift check, character merge, and global voice library.
+const driftCheck = await call(`/api/projects/${projectId}/voice-drift/check`, { method: 'POST', body: JSON.stringify({}) });
+check('voice-drift check endpoint runs cleanly', driftCheck.status === 200 && driftCheck.payload.method === 'mfcc13-zscore-loo@v1', JSON.stringify(driftCheck.payload));
+const mergeSource = finalProject.state.characters.find((c) => c.id !== 'narrator');
+if (mergeSource) {
+  const merged = await call(`/api/projects/${projectId}/characters/merge`, { method: 'POST', body: JSON.stringify({ sourceRoleId: mergeSource.id, targetRoleId: 'narrator' }) });
+  check('character merge rewrites dialogue lines into target', merged.status === 200 && merged.payload.targetRoleId === 'narrator' && !merged.payload.project.state.characters.some((c) => c.id === mergeSource.id), JSON.stringify(merged.payload));
+}
+const libList = await call('/api/voice-library');
+check('voice library endpoint returns array', libList.status === 200 && Array.isArray(libList.payload.voices));
+
 // 14. seed script is idempotent: force mode skips when the marker exists
 const seed = await new Promise((resolve) => {
   const child = spawn(process.execPath, ['scripts/seed-sample.mjs'], { env: { ...process.env, SHENGCHANG_RUNTIME_DIR: scratchRuntime }, stdio: ['ignore', 'pipe', 'inherit'] });

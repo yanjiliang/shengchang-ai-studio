@@ -836,3 +836,34 @@ button.issue-copy { padding: 0; border: 0; background: transparent; font: inheri
 .task-billing .task-billing-warning { display: flex; align-items: center; gap: 4px; color: var(--color-warning); }
 .task-failures li span.is-cached { color: var(--color-mint); }
 .task-failures li span.is-missing-usage { color: var(--color-warning); }
+
+/* v0.3.0 · 声音一致性闭环（角色合并 / 个人声优库 / 声纹偏离复检） */
+.detail-top-copy { flex: 1; min-width: 0; }
+.detail-merge-btn { margin-left: auto; white-space: nowrap; flex-shrink: 0; }
+.breeze-role-meta { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--color-line); border-radius: var(--radius-sm); background: var(--color-paper-2); }
+.breeze-role-meta summary { cursor: pointer; color: var(--color-muted); font-size: 10px; font-weight: 600; }
+.breeze-role-meta[open] summary { margin-bottom: 10px; color: var(--color-text); }
+.dialog-form { display: flex; flex-direction: column; gap: 10px; }
+.vd-library { display: flex; flex-direction: column; gap: 12px; }
+.vd-library-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vd-library-bar .search-field { flex: 1; min-width: 180px; }
+.vd-library-filters { display: flex; gap: 6px; }
+.vd-library-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; min-height: 140px; padding: 18px; border: 1px dashed var(--color-line); border-radius: var(--radius-sm); color: var(--color-muted); font-size: 10px; text-align: center; }
+.vd-library-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.vd-library-item { display: flex; flex-direction: column; gap: 6px; padding: 12px; border: 1px solid var(--color-line); border-radius: var(--radius-sm); background: var(--color-paper-2); }
+.vd-library-item.is-default-narrator { border-color: color-mix(in srgb, var(--color-accent) 55%, var(--color-line)); }
+.vd-library-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vd-library-head strong { font-size: 12px; color: var(--color-text); }
+.vd-library-head small { color: var(--color-dim); font-size: 9px; margin-left: auto; }
+.vd-library-badge { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border-radius: 999px; background: color-mix(in srgb, var(--color-accent) 16%, transparent); color: var(--color-accent); font-size: 9px; font-weight: 600; }
+.vd-library-desc { margin: 0; color: var(--color-muted); font-size: 10px; line-height: 1.5; }
+.vd-library-tags { display: flex; gap: 5px; flex-wrap: wrap; }
+.vd-library-tags span { padding: 2px 6px; border-radius: 4px; border: 1px solid var(--color-line); color: var(--color-dim); font-size: 9px; }
+.vd-library-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.review-drift-roles { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 14px; border-bottom: 1px solid var(--color-line); background: var(--color-paper-2); }
+.review-drift-check-btn { margin-left: auto; }
+.review-drift-card { padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--color-warning) 45%, var(--color-line)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--color-warning) 8%, transparent); }
+.review-drift-card.is-acknowledged { border-color: var(--color-line); background: var(--color-paper-2); }
+.review-drift-card h4 { display: flex; align-items: center; gap: 5px; color: var(--color-warning); }
+.review-drift-card.is-acknowledged h4 { color: var(--color-muted); }
+

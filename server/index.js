@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { buildGenerationRequests, normalizeEmotionOff } from '../shared/generation-requests.mjs';
 import { publicConfig, readConfig, writeConfig } from './config-store.js';
 import { TTS_SLOT_FIELDS, applyTtsUpdate } from './tts-providers.js';
-import { archiveProject, createProject, getProject, listPersistentTasks, listProjects, updateProject } from './database.js';
+import { archiveProject, createProject, getProject, isVoiceFileReferenced, listPersistentTasks, listProjects, updateProject } from './database.js';
 import { designVoice, validateProviderConfig, validateSoundConfig } from './model-adapters.js';
 import { assertDialogueFilesPresent, ensureRuntime, exportSceneTimeline, extractPeaks, inspectProjectMedia, probeDuration, probeFfmpeg, renderScenePreview, runtimePaths, saveUploadedAsset } from './media-store.js';
 import { taskWithQueuePosition, cancelTask, enqueueGeneration, enqueueNovelAnalysis, enqueueOneClick, enqueueProjectExport, enqueueSoundGeneration, estimateBillableCharacters, estimateGeneration, getTask, kickTaskQueue, retryTask } from './task-manager.js';
@@ -20,6 +20,7 @@ import { registerBookImportRoutes } from './book-import-routes.js';
 import { isSoundEvent, oneClickMissingVoiceRoles, planBreezeAutoCasting, planSoundAssets, voiceNotReadyError } from './one-click.js';
 import { annotateStaleness, generationVoiceMap, needsGenerationPredicate, staleLineCount } from './voice-references.js';
 import { registerProductionRoutes } from './production-routes.js';
+import { registerVoiceLibraryRoutes } from './voice-library-routes.js';
 
 const PORT = Number(process.env.SHENGCHANG_API_PORT || 4174);
 // Default binds loopback only. Docker sets SHENGCHANG_BIND_HOST=0.0.0.0 because
@@ -382,7 +383,7 @@ app.delete('/api/assets', async (request, response, next) => {
     const filename = path.basename(url);
     if (!url.startsWith('/media/') || !filename || filename.includes('..')) throw new Error('无效的素材地址');
     if (filename.startsWith('builtin-')) throw new Error('内置素材属于共享资源，不可删除');
-    const referenced = listProjects().some((summary) => {
+    const referenced = isVoiceFileReferenced(filename) || listProjects().some((summary) => {
       const project = getProject(summary.id);
       return (project?.state?.scenes || []).some((scene) => (scene.lines || []).some((line) => line.assetUrl === url || line.audioUrl === url));
     });
@@ -404,6 +405,7 @@ app.post('/api/tasks/:taskId/retry', (request, response, next) => {
 registerBreezeRoutes(app);
 registerBookImportRoutes(app);
 registerProductionRoutes(app);
+registerVoiceLibraryRoutes(app);
 // Unknown API routes must not fall through to the SPA fallback: apiRequest
 // would parse the HTML shell as `{}` and treat the call as a success.
 app.use('/api', (_request, response) => response.status(404).json({ error: '接口不存在' }));

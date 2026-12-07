@@ -64,3 +64,17 @@ test('qualityReport：无场景返回零分空报告', () => {
   assert.equal(report.canExport, false);
   assert.equal(report.issues.length, 0);
 });
+
+test('qualityReport：未确认的声纹偏离进入问题清单，已保持原样的不重复提示', () => {
+  const driftedReport = qualityReport(scene([
+    { id: 'a', type: 'dialogue', speakerId: 'hero', text: '异常句', audioUrl: '/m/a.wav', audioHash: 'h1', voiceDrift: { score: 5.2, flagged: true, audioHash: 'h1', reasons: ['drift'] } },
+  ]), { hero: 'v1' }, null);
+  const driftIssue = driftedReport.issues.find((issue) => issue.id === 'drift');
+  assert.ok(driftIssue);
+  assert.equal(driftIssue.locate, 'a');
+
+  const ackReport = qualityReport(scene([
+    { id: 'a', type: 'dialogue', speakerId: 'hero', text: '已确认', audioUrl: '/m/a.wav', audioHash: 'h1', driftAcknowledgedHash: 'h1', voiceDrift: { score: 5.2, flagged: true, audioHash: 'h1', reasons: ['drift'] } },
+  ]), { hero: 'v1' }, null);
+  assert.equal(ackReport.issues.some((issue) => issue.id === 'drift'), false);
+});

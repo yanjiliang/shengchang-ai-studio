@@ -16,7 +16,8 @@
 // Stage functions are called directly, reusing runGenerationRequests,
 // generateSoundAsset, and analyzeNovel in-process.
 import { randomInt } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pickAssetForEvent } from './asset-recommend.js';
 import { buildAttribution } from './attribution.js';
@@ -27,12 +28,13 @@ import { voiceDirectability } from './directable-voices.js';
 import { mergeAnalyzedCharacters, normalizeAge, normalizeGender } from './character-meta.js';
 import { buildGenerationRequests } from '../shared/generation-requests.mjs';
 import { BREEZE_FALLBACK_TRANSCRIPT, pickReferenceTranscript } from '../shared/reference-transcript.mjs';
-import { getPersistentTask, getProject, updatePersistentTask, updateProject } from './database.js';
+import { getDefaultNarratorVoice, getPersistentTask, getProject, updatePersistentTask, updateProject } from './database.js';
 import { exportProjectTimeline, inspectProjectMedia, runtimePaths } from './media-store.js';
 import { validateSoundConfig } from './model-adapters.js';
 import { analyzeNovel } from './story-analyzer.js';
 import { applyResultsToProject, generateSoundAsset, runGenerationRequests, summarizeBilling } from './task-manager.js';
-import { effectiveVoiceMap, generationVoiceMap, lockReference, needsGenerationPredicate, setRoleAutoError, staleLineCount, transcodeToMonoWav, voiceDesignDescription, voiceReadiness } from './voice-references.js';
+import { analyzeAndSaveProjectDrift, extractVoicePitchFromFile } from './voice-drift.js';
+import { effectiveVoiceMap, generationVoiceMap, lockReference, needsGenerationPredicate, referenceFilePath, setReferencePitch, setRoleAutoError, staleLineCount, transcodeToMonoWav, voiceDesignDescription, voiceReadiness } from './voice-references.js';
 
 // Preset roster (design OQ1: hardcoded known-good voices, simple > clever).
 // Demo accepts any voice id (pitch derives from the string). 豆包预设按
@@ -460,6 +462,8 @@ export async function runOneClickPipeline(task, config, deps = {}) {
     designVoice = null,
     transcodeReference = transcodeToMonoWav,
     lockVoiceReference = lockReference,
+    checkDrift = analyzeAndSaveProjectDrift,
+    getDefaultNarrator = getDefaultNarratorVoice,
   } = deps;
   const completedStages = [...task.payload.completedStages || []];
   const done = (stage) => {
@@ -529,10 +533,46 @@ export async function runOneClickPipeline(task, config, deps = {}) {
       }));
       const usedSeeds = new Set();
       const autoDesigned = [];
+      const libraryAssigned = [];
       const failedRoles = [];
+      const defaultNarrator = getDefaultNarrator?.() || null;
+      const defaultNarratorFile = defaultNarrator?.audioHash && /^[a-f0-9]{64}$/.test(defaultNarrator.audioHash) ? referenceFilePath(defaultNarrator.audioHash) : '';
+      const hasDefaultNarrator = Boolean(defaultNarrator && defaultNarratorFile && existsSync(defaultNarratorFile));
       for (let index = 0; index < toDesign.length; index += 1) {
         if (shouldCancel()) throw cancelledError();
         const role = toDesign[index];
+        // 个人声优库已设置默认旁白且文件在磁盘上：直接复用并锁定，跳过随机音色设计。
+        if (role.roleId === 'narrator' && hasDefaultNarrator) {
+          progress(29 + Math.round((index / toDesign.length) * 5), `音色 · 旁白采用个人声优库默认旁白「${defaultNarrator.name}」`);
+          try {
+            const wav = await readFile(defaultNarratorFile);
+            if (shouldCancel()) throw cancelledError();
+            await lockVoiceReference(config, {
+              projectId: task.projectId,
+              roleId: 'narrator',
+              wav,
+              transcript: defaultNarrator.transcript,
+              description: defaultNarrator.description,
+              seed: defaultNarrator.seed,
+              source: defaultNarrator.source === 'upload' ? 'upload' : 'design',
+              auto: false,
+              durationMs: defaultNarrator.durationMs,
+              f0Hz: defaultNarrator.f0Hz,
+              libraryVoiceId: defaultNarrator.id,
+            });
+            libraryAssigned.push({ roleId: 'narrator', name: role.name, libraryName: defaultNarrator.name });
+            continue;
+          } catch (error) {
+            if (error?.code === 'TASK_CANCELLED') throw cancelledError();
+            if (isBreezeConnectionError(error)) {
+              throw Object.assign(new Error(error.message || 'Breeze 服务连不上'), {
+                code: 'BREEZE_UNREACHABLE',
+                details: { causeCode: error.code, skippedCount: pendingDialogueCount, completedLineCount: 0, remainingLineCount: pendingDialogueCount, failures: [] },
+              });
+            }
+            // 默认旁白读取或注册失败时，继续回落到自动设计流程，不阻断整集。
+          }
+        }
         progress(29 + Math.round((index / toDesign.length) * 5), `音色 · 自动设计 ${index + 1} / ${toDesign.length}：${role.name}`);
         let seed = randomInt(1, 2 ** 31 - 1);
         while (usedSeeds.has(seed)) seed = randomInt(1, 2 ** 31 - 1);
@@ -542,7 +582,7 @@ export async function runOneClickPipeline(task, config, deps = {}) {
           if (shouldCancel()) throw cancelledError();
           const { wav, durationMs } = await transcodeReference(audio.buffer, { enforceDuration: false });
           if (shouldCancel()) throw cancelledError();
-          await lockVoiceReference(config, {
+          const locked = await lockVoiceReference(config, {
             projectId: task.projectId,
             roleId: role.roleId,
             wav,
@@ -553,6 +593,12 @@ export async function runOneClickPipeline(task, config, deps = {}) {
             auto: true,
             durationMs,
           });
+          if (locked?.reference?.audioHash && /^[a-f0-9]{64}$/.test(locked.reference.audioHash) && !Number.isFinite(locked.reference.f0Hz)) {
+            try {
+              const f0Hz = await extractVoicePitchFromFile(referenceFilePath(locked.reference.audioHash), { cacheKey: `ref:${locked.reference.audioHash}` });
+              if (Number.isFinite(f0Hz)) setReferencePitch(task.projectId, role.roleId, locked.reference.referenceId, f0Hz);
+            } catch { /* best-effort pitch metadata */ }
+          }
           autoDesigned.push(role);
         } catch (error) {
           if (error?.code === 'TASK_CANCELLED') throw cancelledError();
@@ -582,6 +628,7 @@ export async function runOneClickPipeline(task, config, deps = {}) {
 
       const fallbackRoles = autoDesigned.filter((role) => role.usedFallbackDescription);
       const notes = [];
+      if (libraryAssigned.length) notes.push(`旁白已自动复用个人声优库默认旁白「${libraryAssigned[0].libraryName}」`);
       if (autoDesigned.length) notes.push(`已为 ${autoDesigned.length} 个角色自动设计并锁定 Breeze 参考音（标记为「自动选角」，可在角色音色页试听或更换）：${autoDesigned.map((role) => role.name).join('、')}`);
       if (fallbackRoles.length) notes.push(`${fallbackRoles.length} 个角色缺少声音描述，已按默认中性声线自动设计：${fallbackRoles.map((role) => role.name).join('、')}`);
       if (failedRoles.length) notes.push(`${failedRoles.length} 个角色自动选角失败，相关台词未生成（请在角色音色页设计或上传参考音）：${failedRoles.map((role) => `${role.name}（${role.reason.replace(/^自动设计没成功：/, '')}）`).join('、')}`);
@@ -774,11 +821,13 @@ export async function runOneClickPipeline(task, config, deps = {}) {
     }
   }
 
-  // Stage 5: 体检 - media health report feeds the attention list.
+  // Stage 5: 体检 - media health report + acoustic voice-drift check feed the attention list.
   if (!skip('体检')) {
     if (shouldCancel()) throw cancelledError();
-    progress(85, '体检 · 正在检查音频文件健康');
+    progress(85, '体检 · 正在检查音频文件健康与声纹一致性');
     await inspectMedia(getProject(task.projectId));
+    if (shouldCancel()) throw cancelledError();
+    await checkDrift(task.projectId, config).catch(() => null);
     done('体检');
   }
 
@@ -876,5 +925,13 @@ function buildAttentionList(project, mediaReport, config = {}, { failedSoundLine
   }
   const invalid = mediaReport?.scenes?.reduce((sum, scene) => sum + (scene.invalidFileCount || 0), 0);
   if (invalid) attention.push(`${invalid} 个音频文件无法解码，请重新生成或重新绑定`);
+  const drifted = (state.scenes || []).flatMap((scene) => (scene.lines || []).filter((line) => (
+    line.type === 'dialogue'
+    && line.audioUrl
+    && line.voiceDrift?.flagged === true
+    && (!line.voiceDrift.audioHash || !line.audioHash || line.voiceDrift.audioHash === line.audioHash)
+    && !(line.driftAcknowledgedHash && line.driftAcknowledgedHash === line.audioHash)
+  )));
+  if (drifted.length) attention.push(`${drifted.length} 句对白疑似音色偏离，建议在「制作中心 · 审听修句」试听对比或重摇`);
   return attention;
 }

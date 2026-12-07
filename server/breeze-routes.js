@@ -8,13 +8,17 @@ import { readFile } from 'node:fs/promises';
 import express from 'express';
 import { REFERENCE_STABLE_MIN_SECONDS } from '../shared/reference-transcript.mjs';
 import { readConfig } from './config-store.js';
+import { getVoiceLibraryItem } from './database.js';
 import { breezeHealth, BreezeError } from './breeze.js';
 import { enqueueVoiceDesign } from './task-manager.js';
 import { laneFor } from './breeze-lane.js';
 import { findTake } from './voice-design.js';
+import { extractVoicePitchFromFile } from './voice-drift.js';
 import {
-  REFERENCE_MAX_BYTES, ReferenceError, lockReference, referenceImpact, requireProjectRole,
-  transcodeToMonoWav, validateTranscript, validateUploadFile,
+  REFERENCE_MAX_BYTES, ReferenceError, listReferenceHistory, lockReference,
+  referenceFilePath, referenceImpact, relockReference, requireProjectRole,
+  setReferencePitch, transcodeToMonoWav, unlockReference, validateTranscript,
+  validateUploadFile,
 } from './voice-references.js';
 
 export function sendError(response, error, next) {
@@ -75,7 +79,7 @@ export function registerBreezeRoutes(app) {
     } catch (error) { sendError(response, error, next); }
   });
 
-  // 锁定参考音：JSON { takeId }（来自音色设计试听）或 multipart { file, transcript }（上传）。
+  // 锁定参考音：JSON { takeId }（来自音色设计试听）、JSON { libraryVoiceId }（来自个人声优库）或 multipart { file, transcript }（上传）。
   app.post(`${ROLE_BASE}/voice-reference`, receiveMultipart, async (request, response, next) => {
     try {
       const { projectId, roleId } = request.params;
@@ -93,9 +97,24 @@ export function registerBreezeRoutes(app) {
         const { wav, durationMs, warnings: uploadWarnings } = await transcodeToMonoWav(Buffer.from(await file.arrayBuffer()));
         warnings = uploadWarnings;
         locked = await lockReference(config, { projectId, roleId, wav, transcript, description: String(form.get('description') || ''), source: 'upload', durationMs });
+      } else if (request.body?.libraryVoiceId) {
+        const item = getVoiceLibraryItem(request.body.libraryVoiceId);
+        if (!item) throw new ReferenceError('声优库中找不到该条目', { status: 404, code: 'LIBRARY_VOICE_NOT_FOUND' });
+        let wav;
+        try { wav = await readFile(referenceFilePath(item.audioHash)); } catch {
+          throw new ReferenceError(`声优库音频文件丢失（${item.audioUrl}），无法锁定`, { status: 409, code: 'REFERENCE_FILE_MISSING' });
+        }
+        if (Number.isFinite(item.durationMs) && item.durationMs > 0 && item.durationMs < REFERENCE_STABLE_MIN_SECONDS * 1000) {
+          warnings = [{ code: 'REFERENCE_SHORT', message: `参考音频 ${(item.durationMs / 1000).toFixed(1)} 秒，短于稳定克隆建议的 ${REFERENCE_STABLE_MIN_SECONDS} 秒，声纹可能漂移`, durationMs: item.durationMs, recommendedMinSeconds: REFERENCE_STABLE_MIN_SECONDS, recommendedMaxSeconds: 15 }];
+        }
+        locked = await lockReference(config, {
+          projectId, roleId, wav, transcript: item.transcript, description: item.description,
+          seed: item.seed, source: item.source === 'upload' ? 'upload' : 'design',
+          durationMs: item.durationMs, f0Hz: item.f0Hz, libraryVoiceId: item.id,
+        });
       } else {
         const takeId = request.body?.takeId;
-        if (!takeId) throw new ReferenceError('需要 JSON { takeId } 或 multipart { file, transcript }', { code: 'REFERENCE_INPUT_REQUIRED', rule: 'body' });
+        if (!takeId) throw new ReferenceError('需要 JSON { takeId }、{ libraryVoiceId } 或 multipart { file, transcript }', { code: 'REFERENCE_INPUT_REQUIRED', rule: 'body' });
         const take = await findTake(projectId, roleId, takeId);
         const { wav, durationMs } = await transcodeToMonoWav(await readFile(take.file), { enforceDuration: false });
         if (Number.isFinite(durationMs) && durationMs > 0 && durationMs < REFERENCE_STABLE_MIN_SECONDS * 1000) {
@@ -103,8 +122,46 @@ export function registerBreezeRoutes(app) {
         }
         locked = await lockReference(config, { projectId, roleId, wav, transcript: take.transcript, description: take.description, seed: take.take.seed, source: 'design', durationMs });
       }
-      const { reference, unchanged } = locked;
-      response.status(unchanged ? 200 : 201).json({ referenceId: reference.referenceId, audioHash: reference.audioHash, source: reference.source, version: reference.version, breezeVoiceId: reference.breezeVoiceId, audioUrl: reference.audioUrl, transcript: reference.transcript, durationMs: reference.durationMs ?? null, unchanged, warnings });
+      let { reference } = locked;
+      const { unchanged } = locked;
+      if (!Number.isFinite(reference.f0Hz)) {
+        const f0Hz = await extractVoicePitchFromFile(referenceFilePath(reference.audioHash), { cacheKey: `ref:${reference.audioHash}` }).catch(() => null);
+        if (Number.isFinite(f0Hz)) reference = setReferencePitch(projectId, roleId, reference.referenceId, f0Hz) || reference;
+      }
+      response.status(unchanged ? 200 : 201).json({ referenceId: reference.referenceId, audioHash: reference.audioHash, source: reference.source, version: reference.version, breezeVoiceId: reference.breezeVoiceId, audioUrl: reference.audioUrl, transcript: reference.transcript, durationMs: reference.durationMs ?? null, f0Hz: reference.f0Hz ?? null, unchanged, warnings });
+    } catch (error) { sendError(response, error, next); }
+  });
+
+  // 解除锁定：把当前参考音归档进历史版本，保留磁盘文件。
+  app.delete(`${ROLE_BASE}/voice-reference`, async (request, response, next) => {
+    try {
+      const outcome = await unlockReference(request.params.projectId, request.params.roleId);
+      response.json(outcome);
+    } catch (error) { sendError(response, error, next); }
+  });
+
+  // 历史参考音版本列表（只读）。
+  app.get(`${ROLE_BASE}/voice-reference/history`, (request, response, next) => {
+    try {
+      response.json(listReferenceHistory(request.params.projectId, request.params.roleId));
+    } catch (error) { sendError(response, error, next); }
+  });
+
+  // 换回历史版本：重新注册到 Breeze 并设为当前参考音。
+  app.post(`${ROLE_BASE}/voice-reference/relock`, async (request, response, next) => {
+    try {
+      const config = await readConfig();
+      const { reference, unchanged, history } = await relockReference(config, {
+        projectId: request.params.projectId,
+        roleId: request.params.roleId,
+        referenceId: request.body?.referenceId,
+      });
+      response.json({
+        referenceId: reference.referenceId, audioHash: reference.audioHash, source: reference.source,
+        version: reference.version, breezeVoiceId: reference.breezeVoiceId, audioUrl: reference.audioUrl,
+        transcript: reference.transcript, durationMs: reference.durationMs ?? null, f0Hz: reference.f0Hz ?? null,
+        unchanged, history, warnings: [],
+      });
     } catch (error) { sendError(response, error, next); }
   });
 

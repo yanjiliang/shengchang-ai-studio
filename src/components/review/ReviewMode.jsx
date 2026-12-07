@@ -1,8 +1,9 @@
-import { AlertTriangle, ChevronLeft, ChevronRight, Download, Flag, LoaderCircle, Pause, Play, RefreshCw, Wrench } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight, Download, Flag, LoaderCircle, Pause, Play, RefreshCw, ShieldCheck, Shuffle, Wrench } from 'lucide-react';
 import { EXPORT_LOCK_TEXT } from '../../lib/export-lock.js';
 import { exportFailureView, resolveMissingLines } from '../../lib/export-failure.js';
 import { ExportFailure } from '../ExportFailure';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { acknowledgePatch, roleDriftSummaries, typicalLine as findTypicalLine, undoAcknowledgePatch } from '../../lib/drift.js';
 import { finishPendingLabel, mixFreshText } from '../../lib/one-click.js';
 import { chainApi } from '../../lib/chain-api.js';
 import {
@@ -29,7 +30,7 @@ function ReviewToast({ toast, onHide }) {
 }
 
 // 审听修句。一个项目 = 一集，episodeId = projectId。
-export function ReviewMode({ project, exportLocked = false, breezeMode, breeze, batchRunning = false, onUpdateAnyLine, onSaveNow, onAccepted, onGoProduce, onRegenerateLines, onFinishPending = null, refreshToken = 0 }) {
+export function ReviewMode({ project, exportLocked = false, breezeMode, breeze, batchRunning = false, onUpdateAnyLine, onSaveNow, onAccepted, onGoProduce, onRegenerateLines, onFinishPending = null, onRefreshProject = null, initialFilter = 'all', refreshToken = 0 }) {
   const projectId = project.id;
   const scenes = project.state?.scenes || [];
   const lines = useMemo(() => reviewLines(scenes), [scenes]);
@@ -67,9 +68,44 @@ export function ReviewMode({ project, exportLocked = false, breezeMode, breeze, 
   const currentLine = lines[currentIndex] || null;
 
   // ---- 选中句 / 检查面板 ----
-  const [filter, setFilter] = useState('all');
-  const visible = useMemo(() => filterLines(lines, filter), [lines, filter]);
+  const [filter, setFilter] = useState(initialFilter || 'all');
+  const [driftRoleId, setDriftRoleId] = useState('');
+  const [checkingDrift, setCheckingDrift] = useState(false);
+  useEffect(() => { if (initialFilter) { setFilter(initialFilter); setDriftRoleId(''); } }, [initialFilter]);
+  const visible = useMemo(() => {
+    const base = filterLines(lines, filter);
+    return filter === 'drift' && driftRoleId ? base.filter((line) => line.speakerId === driftRoleId) : base;
+  }, [lines, filter, driftRoleId]);
   const visibleIds = useMemo(() => visible.map((line) => line.id), [visible]);
+  const driftSummaries = useMemo(() => roleDriftSummaries(lines, project.state?.characters || []).filter((item) => item.drifted > 0), [lines, project.state?.characters]);
+  const runDriftCheck = async () => {
+    if (checkingDrift) return;
+    setCheckingDrift(true);
+    try {
+      await onSaveNow?.();
+      const result = await chainApi.checkVoiceDrift(projectId);
+      await onRefreshProject?.();
+      if (result.flaggedLineCount > 0) {
+        showToast(`声纹复检完成：检查 ${result.checkedLineCount} 句，发现 ${result.flaggedLineCount} 句可能换人`, { label: '只看偏离句', run: () => { setFilter('drift'); setDriftRoleId(''); } });
+      } else if (result.checkedLineCount > 0) {
+        showToast(`声纹复检完成：${result.checkedLineCount} 句音色稳定一致`);
+      } else {
+        showToast('可检查的有效对白不足（单角色需锁定参考音或至少 3 句对白）');
+      }
+    } catch (error) {
+      showToast(`声纹复检失败：${error.message}`);
+    } finally {
+      setCheckingDrift(false);
+    }
+  };
+  const rerollDrifted = () => {
+    const targets = filter === 'drift' && driftRoleId
+      ? lines.filter((line) => isDrifted(line) && line.speakerId === driftRoleId)
+      : lines.filter(isDrifted);
+    if (!targets.length || !onRegenerateLines) return;
+    const charCount = targets.reduce((sum, line) => sum + String(line.text || '').length, 0);
+    onRegenerateLines(targets.map((line) => line.id), { charCount, rerollSeeds: breezeMode });
+  };
   const [selectedId, setSelectedId] = useState(null);
   const selected = lines.find((line) => line.id === selectedId) || lines[0] || null;
   const selectedIndex = selected ? indexOf.get(selected.id) : -1;
@@ -409,6 +445,9 @@ export function ReviewMode({ project, exportLocked = false, breezeMode, breeze, 
         line={selected} index={selectedIndex} prevLine={prevLine} timelineItem={timeline?.[selectedIndex]} sceneNumber={(selected?.sceneIndex ?? 0) + 1}
         nameOf={nameOf} emotions={emotions} takes={takes} job={selectedJob} breezeOnline={breezeOnline} batchRunning={batchRunning} busy={busy}
         tailSegment={tailSegment} draft={draftState.draft} onDraft={draftState.update} breezeMode={breezeMode}
+        typicalLine={selected ? findTypicalLine(lines, selected) : null}
+        onAcknowledgeDrift={selected ? () => { onUpdateAnyLine(selected.id, acknowledgePatch(selected)); showToast(`第 ${selectedIndex + 1} 句已保持原样`, { label: '撤销', run: () => onUpdateAnyLine(selected.id, undoAcknowledgePatch()) }); } : null}
+        onUndoAcknowledgeDrift={selected ? () => { onUpdateAnyLine(selected.id, undoAcknowledgePatch()); showToast(`已恢复第 ${selectedIndex + 1} 句的音色偏离提示`); } : null}
         onPlayFrom={() => { setDetached(false); goTo(selected, { play: true }); }}
         onToggleMark={() => toggleMark(selected)} onToggleReason={(reason) => toggleReason(selected, reason)}
         onRegen={() => regen(selected)} onCancelJob={() => jobs.cancel(selected)}
@@ -464,7 +503,20 @@ export function ReviewMode({ project, exportLocked = false, breezeMode, breeze, 
         <div className="review-banner is-drift" role="note">
           <AlertTriangle size={14} aria-hidden="true" />
           <p>{banner.text}</p>
-          {filter !== 'drift' ? <button type="button" className="button ghost-button" onClick={() => setFilter('drift')}>{banner.action}</button> : null}
+          {filter !== 'drift' ? <button type="button" className="button ghost-button" onClick={() => { setFilter('drift'); setDriftRoleId(''); }}>{banner.action}</button> : null}
+          {onRegenerateLines ? <button type="button" className="button secondary-button" disabled={!breezeOnline || batchRunning} onClick={rerollDrifted}><Shuffle size={13} />批量重摇偏离句（{filter === 'drift' && driftRoleId ? visible.length : counts.drift}）</button> : null}
+        </div>
+      ) : null}
+      {driftSummaries.length ? (
+        <div className="review-drift-roles" role="group" aria-label="按角色查看偏离句">
+          {driftSummaries.map((item) => {
+            const active = filter === 'drift' && driftRoleId === item.roleId;
+            return (
+              <button key={item.roleId} type="button" className={`chip ${active ? 'is-on' : ''}`} aria-pressed={active} onClick={() => { setFilter('drift'); setDriftRoleId(active ? '' : item.roleId); }}>
+                {item.text}
+              </button>
+            );
+          })}
         </div>
       ) : null}
 
@@ -473,8 +525,11 @@ export function ReviewMode({ project, exportLocked = false, breezeMode, breeze, 
           <div className="review-filters" role="tablist" aria-label="筛选">
             {/* fe-0010：没有音色相似度数据（可能换人 0）就不显示这个筛选，免得一个「0」看着像查过了。 */}
             {[['all', '全部'], ['marked', '已标记'], ['drift', '可能换人']].filter(([key]) => key !== 'drift' || counts.drift > 0 || filter === 'drift').map(([key, label]) => (
-              <button key={key} type="button" role="tab" aria-selected={filter === key} aria-controls="review-list" className={`filter-tab ${filter === key ? 'is-active' : ''}`} onClick={() => setFilter(key)}>{label} <span>{counts[key]}</span></button>
+              <button key={key} type="button" role="tab" aria-selected={filter === key} aria-controls="review-list" className={`filter-tab ${filter === key ? 'is-active' : ''}`} onClick={() => { setFilter(key); if (key !== 'drift') setDriftRoleId(''); }}>{label} <span>{counts[key]}</span></button>
             ))}
+            <button type="button" className="button ghost-button review-drift-check-btn" disabled={checkingDrift} onClick={runDriftCheck} title="重新检测整集对白的声纹一致性">
+              {checkingDrift ? <LoaderCircle size={13} className="spin" /> : <ShieldCheck size={13} />}{checkingDrift ? '复检中…' : '声纹复检'}
+            </button>
           </div>
           <div id="review-list" ref={listRef} className="review-list" role="list" aria-label={`台词（${visible.length} 句）`} onScroll={onScroll}>
             {!visible.length && !lines.length && linesLoading ? <p className="review-list-loading" role="status"><LoaderCircle size={14} className="spin" aria-hidden="true" />{readingLinesText(expectedLineCount)}</p> : null}

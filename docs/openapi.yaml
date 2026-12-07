@@ -196,6 +196,64 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '415': { $ref: '#/components/responses/Error' }
         '502': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: deleteProjectsRolesVoiceReference
+      tags: [voices]
+      summary: 解除角色参考音锁定（当前版本归档进历史，磁盘文件保留）
+      parameters: [ { $ref: '#/components/parameters/projectId' }, { $ref: '#/components/parameters/roleId' } ]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unlocked: { type: boolean }
+                  previous: { $ref: '#/components/schemas/VoiceReference' }
+                  history: { type: array, items: { $ref: '#/components/schemas/VoiceReference' } }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/roles/{roleId}/voice-reference/history:
+    get:
+      operationId: getProjectsRolesVoiceReferenceHistory
+      tags: [voices]
+      summary: 查询角色参考音的历史版本列表（最多 10 版）
+      parameters: [ { $ref: '#/components/parameters/projectId' }, { $ref: '#/components/parameters/roleId' } ]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  current: { oneOf: [ { $ref: '#/components/schemas/VoiceReference' }, { type: 'null' } ] }
+                  history: { type: array, items: { $ref: '#/components/schemas/VoiceReference' } }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/roles/{roleId}/voice-reference/relock:
+    post:
+      operationId: postProjectsRolesVoiceReferenceRelock
+      tags: [voices]
+      summary: 换回历史参考音版本（重新注册到 Breeze 并设为当前参考音）
+      parameters: [ { $ref: '#/components/parameters/projectId' }, { $ref: '#/components/parameters/roleId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [referenceId]
+              properties:
+                referenceId: { type: string }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VoiceReference' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/roles/{roleId}/voice-reference/impact:
     get:
       operationId: getProjectsRolesVoiceReferenceImpact
@@ -233,6 +291,86 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/VoiceReadiness' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/characters/merge:
+    post:
+      operationId: postProjectsCharactersMerge
+      tags: [voices]
+      summary: 合并重复角色（将源角色台词原子迁入目标角色）
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sourceRoleId, targetRoleId]
+              properties:
+                sourceRoleId: { type: string }
+                targetRoleId: { type: string }
+                keepVoice: { type: string, enum: [target, source], default: target }
+      responses:
+        '200':
+          description: OK
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/voice-drift/check:
+    post:
+      operationId: postProjectsVoiceDriftCheck
+      tags: [production]
+      summary: 对项目已生成对白执行声纹偏离复检并写回每句 voiceDrift
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sceneId: { type: string }
+      responses:
+        '200':
+          description: OK
+        '404': { $ref: '#/components/responses/Error' }
+  /api/voice-library:
+    get:
+      operationId: getVoiceLibrary
+      tags: [voices]
+      summary: 列出跨作品个人声优库条目
+      responses:
+        '200':
+          description: OK
+    post:
+      operationId: postVoiceLibrary
+      tags: [voices]
+      summary: 保存角色参考音到个人声优库（支持 JSON 角色引用或 multipart 上传）
+      responses:
+        '201':
+          description: Created
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/voice-library/{voiceId}:
+    patch:
+      operationId: patchVoiceLibrary
+      tags: [voices]
+      summary: 更新个人声优库条目的名称、标签、性别年龄或默认旁白标记
+      parameters:
+        - { name: voiceId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: deleteVoiceLibrary
+      tags: [voices]
+      summary: 从个人声优库移除条目（仅在所有作品均不再引用时删除磁盘音频）
+      parameters:
+        - { name: voiceId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
         '404': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/export-precheck:
     get:
@@ -586,6 +724,12 @@ components:
         - BREEZE_ERROR             # 502，其他 Breeze 错误
         - LINE_TAKE_INVALID        # 400，其他单句试听参数错误
         - GENERATION_FAILED        # 任务事件里的 code
+        - REFERENCE_HISTORY_NOT_FOUND # 404，换回的历史参考音不存在
+        - LIBRARY_VOICE_NOT_FOUND  # 404，声优库中找不到该条目
+        - LIBRARY_VOICE_INVALID    # 400，声优库创建参数无效
+        - CHARACTER_MERGE_INVALID  # 400，角色合并参数无效
+        - CANNOT_MERGE_NARRATOR    # 400，禁止删除旁白角色
+        - ONE_CLICK_RUNNING        # 409，一键成片运行中，暂不可变更结构
     WarningCode:
       type: string
       description: 响应 warnings[] 里的代码（请求成功，只是提示）
@@ -708,6 +852,8 @@ components:
         breezeVoiceId: { type: string }
         audioUrl: { type: string }
         transcript: { type: string, maxLength: 500 }
+        durationMs: { type: [integer, 'null'] }
+        f0Hz: { type: [number, 'null'], description: '参考音中位数基频（Hz），用于界面展示音高' }
         unchanged: { type: boolean }
         warnings:
           type: array

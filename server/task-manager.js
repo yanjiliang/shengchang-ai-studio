@@ -4,7 +4,7 @@ import { mergeAnalyzedCharacters } from './character-meta.js';
 import { mergeAppendedAnalysis } from './append-analysis.js';
 import path from 'node:path';
 import { readConfig } from './config-store.js';
-import { audioContentHash, cacheAudio, createPersistentTask, deleteAudioCache, findCachedAudio, getPersistentTask, getProject, listAudioCache, listProjects, markBookChapterFailed, markBookChapterImported, nextQueuedTask, requestTaskCancellation, soundContentHash, touchCachedAudio, updatePersistentTask, updateProject } from './database.js';
+import { audioContentHash, cacheAudio, createPersistentTask, deleteAudioCache, findCachedAudio, getPersistentTask, getProject, isVoiceFileReferenced, listAudioCache, listProjects, markBookChapterFailed, markBookChapterImported, nextQueuedTask, requestTaskCancellation, soundContentHash, touchCachedAudio, updatePersistentTask, updateProject } from './database.js';
 import { exportProjectTimeline, probeDuration, runtimePaths, saveMedia } from './media-store.js';
 import { synthesize, synthesizeSound } from './model-adapters.js';
 import { analyzeNovel } from './story-analyzer.js';
@@ -16,6 +16,7 @@ import { cancelJobEverywhere, laneFor, PRIORITY, queuePositionOf } from './breez
 import { BreezeError, breezeHealth, isBreezeConnectionError } from './breeze.js';
 import { createVoiceDesignJob, runVoiceDesignTask } from './voice-design.js';
 import { createLineTakeJob, runLineTakeTask } from './line-takes.js';
+import { analyzeAndSaveProjectDrift } from './voice-drift.js';
 
 const MAX_CONCURRENCY = 2;
 const INTERACTIVE_SLOTS = 1;
@@ -66,6 +67,8 @@ async function evictAudioCacheIfNeeded(limitGb) {
     }
     // 单句试听（A/B 历史）引用的缓存文件也保留，否则“采用旧试听”会 410。
     for (const record of Object.values(project?.state?.lineTakes || {})) for (const take of record?.takes || []) if (take.audioUrl) referenced.add(path.basename(take.audioUrl));
+    for (const ref of Object.values(project?.state?.voiceReferences || {})) if (ref?.audioUrl) referenced.add(path.basename(ref.audioUrl));
+    for (const list of Object.values(project?.state?.voiceReferenceHistory || {})) for (const ref of list || []) if (ref?.audioUrl) referenced.add(path.basename(ref.audioUrl));
   }
   let total = 0;
   const entries = [];
@@ -78,7 +81,8 @@ async function evictAudioCacheIfNeeded(limitGb) {
   for (const entry of entries) {
     if (total <= limitBytes) break;
     deleteAudioCache(entry.row.content_hash);
-    if (!referenced.has(path.basename(entry.row.url))) await unlink(entry.file).catch(() => {});
+    const base = path.basename(entry.row.url);
+    if (!referenced.has(base) && !isVoiceFileReferenced(base)) await unlink(entry.file).catch(() => {});
     total -= entry.size;
   }
 }
@@ -206,17 +210,18 @@ export async function runGenerationRequests(config, requests, { projectId, scene
       const resolved = resolveReferenceRequest(config, projectState, { ...request, text: applyPronunciation(request.text, projectDictionary) });
       const contentHash = audioContentHash(config, resolved);
       const cached = findCachedAudio(contentHash);
+      const reqSeed = Number.isSafeInteger(request.seed) ? { requestSeed: request.seed } : {};
       if (await validCache(cached)) {
         // Hit: record last_used_at only (eviction is LRU). created_at must keep
         // meaning "when this audio was generated" — re-inserting it made every
         // cache hit look like a fresh render (0005).
         touchCachedAudio(contentHash);
-        results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: cached.url, mime: cached.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: true, createdAt: Date.now() });
+        results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: cached.url, mime: cached.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: true, ...reqSeed, createdAt: Date.now() });
       } else {
         const recovered = await recoverCachedAudioFromDisk(contentHash);
         if (recovered) {
           cacheAudio({ contentHash, url: recovered.url, mime: recovered.mime, provider: config.provider || '', model: config.model || '', voiceId: resolved.voiceId || '' });
-          results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: recovered.url, mime: recovered.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: true, createdAt: Date.now() });
+          results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: recovered.url, mime: recovered.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: true, ...reqSeed, createdAt: Date.now() });
         } else {
           if (preflightPending) {
             preflightPending = false;
@@ -248,7 +253,7 @@ export async function runGenerationRequests(config, requests, { projectId, scene
           const extension = extensionForMime(audio.mime, config.audioFormat);
           const saved = await saveMedia(contentHash, extension, audio.buffer);
           cacheAudio({ contentHash, url: saved.url, mime: audio.mime, provider: config.provider || '', model: config.model || '', voiceId: resolved.voiceId || '' });
-          results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: saved.url, mime: audio.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: false, ...(Number.isSafeInteger(audio.seed) ? { seed: audio.seed } : {}), usage: audio.usage || null, usageExpected: config.provider === 'volcengine-api-key', createdAt: Date.now() });
+          results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: saved.url, mime: audio.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: false, ...reqSeed, ...(Number.isSafeInteger(audio.seed) ? { seed: audio.seed } : {}), usage: audio.usage || null, usageExpected: config.provider === 'volcengine-api-key', createdAt: Date.now() });
         }
       }
     } catch (error) {
@@ -312,7 +317,10 @@ async function runGenerationTask(task, config) {
       });
       return;
     }
-    if (!isDirectionLab) applyResultsToProject(task.projectId, task.sceneId, outcome.results);
+    if (!isDirectionLab) {
+      applyResultsToProject(task.projectId, task.sceneId, outcome.results);
+      if (outcome.results.length) await analyzeAndSaveProjectDrift(task.projectId, config).catch(() => {});
+    }
     await evictAudioCacheIfNeeded(config.cacheLimitGb);
     const { results, failures } = outcome;
     const { cacheHits, billedCharacters, freshCount, missingUsageCount } = summarizeBilling(results);

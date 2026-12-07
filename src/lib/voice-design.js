@@ -262,6 +262,8 @@ export function voiceFromReference(reference, cached = null) {
     ...(reference.auto ? { auto: true } : { auto: false }),
     ...(kind === 'uploaded' ? {} : { description: reference.description || same.description || '', seed: reference.seed ?? same.seed ?? null }),
     durationSec: Number.isFinite(reference.durationMs) ? reference.durationMs / 1000 : same.durationSec ?? null,
+    f0Hz: Number.isFinite(reference.f0Hz) ? reference.f0Hz : same.f0Hz ?? null,
+    ...(reference.libraryVoiceId ? { libraryVoiceId: reference.libraryVoiceId } : {}),
     lockedAt: reference.createdAt ? new Date(reference.createdAt).toISOString() : same.lockedAt || null,
     version: reference.version || same.version || 1,
   };

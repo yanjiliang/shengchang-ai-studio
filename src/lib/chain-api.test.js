@@ -9,8 +9,30 @@ const recorder = (payload = {}, status = 200) => {
   return { api, calls };
 };
 
-test('openapi 没有的能力全部关掉（界面据此隐藏按钮）', () => {
-  assert.deepEqual(Object.values(capabilities), [false, false, false, false]);
+test('能力开关：解锁参考音与历史回退已开启，其余未实现能力保持关闭', () => {
+  assert.deepEqual(capabilities, { unlockReference: true, referenceHistory: true, undoRemix: false, takeTextOverride: false });
+});
+
+test('参考音解锁 / 历史回退 / 声优库锁定 / 角色合并 / 声纹复检路径与参数', async () => {
+  const { api, calls } = recorder({ ok: true });
+  await api.unlockReference('r1', { projectId: 'p1' });
+  await api.referenceHistory('r1', { projectId: 'p1' });
+  await api.relockReference('r1', { projectId: 'p1', referenceId: 'ref-1' });
+  await api.lockLibraryReference('r1', { projectId: 'p1', libraryVoiceId: 'lib-1' });
+  await api.mergeCharacters('p1', { sourceRoleId: 'a', targetRoleId: 'b', keepVoice: 'source' });
+  await api.checkVoiceDrift('p1', { sceneId: 's1' });
+  assert.deepEqual(calls.map(({ path, method }) => [path, method]), [
+    ['/api/projects/p1/roles/r1/voice-reference', 'DELETE'],
+    ['/api/projects/p1/roles/r1/voice-reference/history', 'GET'],
+    ['/api/projects/p1/roles/r1/voice-reference/relock', 'POST'],
+    ['/api/projects/p1/roles/r1/voice-reference', 'POST'],
+    ['/api/projects/p1/characters/merge', 'POST'],
+    ['/api/projects/p1/voice-drift/check', 'POST'],
+  ]);
+  assert.deepEqual(JSON.parse(calls[2].body), { referenceId: 'ref-1' });
+  assert.deepEqual(JSON.parse(calls[3].body), { libraryVoiceId: 'lib-1' });
+  assert.deepEqual(JSON.parse(calls[4].body), { sourceRoleId: 'a', targetRoleId: 'b', keepVoice: 'source' });
+  assert.deepEqual(JSON.parse(calls[5].body), { sceneId: 's1' });
 });
 
 test('breezeStatus：health 换成界面载荷；404 不抛错，带上 httpStatus', async () => {

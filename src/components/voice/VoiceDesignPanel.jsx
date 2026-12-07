@@ -1,11 +1,14 @@
-import { AlertTriangle, Check, ChevronDown, LoaderCircle, LockKeyhole, Pause, Play, RefreshCw, RotateCcw, Sparkles, Upload, Wifi, WifiOff, X } from 'lucide-react';
+import { AlertTriangle, BookmarkPlus, Check, ChevronDown, LoaderCircle, LockKeyhole, Pause, Play, RefreshCw, RotateCcw, Sparkles, Upload, Wifi, WifiOff, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { api } from '../../lib/api.js';
 import { chainApi } from '../../lib/chain-api.js';
 import { BREEZE_LICENSE_FULL, BREEZE_TIME_NOTE, formatSeconds } from '../../lib/engine.js';
 import { singleAudio } from '../../lib/single-audio.js';
 import { useSingleAudio } from '../../lib/useSingleAudio.js';
 import { CONSENT_TEXT, DIMENSIONS, NEUTRAL_SUFFIX, SEED_TOOLTIP, TAKE_COUNT, cancelButtonText, designPrompt, dimensionsCovered, draftRemainingSeconds, isGenerating, lockedVoice, pickReferenceTranscript, referenceWarningTexts, shortReferenceWarning, staleLineCount, takeQueueText, uploadChecks } from '../../lib/voice-design.js';
+import { ModalShell } from '../ModalShell';
 import { LockDialog } from './LockDialog';
+import { VoiceLibraryTab } from './VoiceLibraryTab';
 
 const VERSION_NAMES = ['第 1 版', '第 2 版', '第 3 版', '第 4 版', '第 5 版', '第 6 版'];
 const versionName = (slot) => VERSION_NAMES[slot] || `第 ${slot + 1} 版`;
@@ -189,7 +192,59 @@ function UploadTab({ character, onLockUpload }) {
   );
 }
 
-function LockedCard({ character, lines, onReplace, onUnlock }) {
+function SaveLibraryDialog({ character, projectId, onSaved, onClose }) {
+  const [name, setName] = useState(character.name || '');
+  const [description, setDescription] = useState(character.voice?.description || character.voiceDescription || character.description || '');
+  const [gender, setGender] = useState(character.gender || '未知');
+  const [age, setAge] = useState(character.age || '未知');
+  const [tagsText, setTagsText] = useState(character.id === 'narrator' ? '旁白' : '');
+  const [isDefaultNarrator, setIsDefaultNarrator] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async () => {
+    setSaving(true);
+    setError('');
+    try {
+      const tags = tagsText.split(/[,，、\s]+/).map((item) => item.trim()).filter(Boolean);
+      const result = await api.saveToVoiceLibrary({
+        projectId,
+        roleId: character.id,
+        name: name.trim() || character.name,
+        description: description.trim(),
+        gender,
+        age,
+        tags,
+        isDefaultNarrator,
+      });
+      onSaved(result.voice);
+      onClose();
+    } catch (failure) {
+      setError(failure.message);
+      setSaving(false);
+    }
+  };
+  return (
+    <ModalShell title={`将「${character.name}」的音色存入声优库`} onClose={onClose} className="voice-library-dialog">
+      <div className="dialog-form">
+        <label className="setting-field"><span>声优名称</span><input value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：沉稳男旁白" /></label>
+        <div className="casting-fields">
+          <label className="setting-field"><span>性别</span><select value={gender} onChange={(event) => setGender(event.target.value)}>{['男', '女', '未知'].map((v) => <option key={v} value={v}>{v}</option>)}</select></label>
+          <label className="setting-field"><span>年龄段</span><select value={age} onChange={(event) => setAge(event.target.value)}>{['儿童', '少年', '青年', '中年', '老年', '未知'].map((v) => <option key={v} value={v}>{v}</option>)}</select></label>
+        </div>
+        <label className="setting-field"><span>声学描述</span><textarea rows={2} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
+        <label className="setting-field"><span>标签（逗号或空格分隔）</span><input value={tagsText} onChange={(event) => setTagsText(event.target.value)} placeholder="例如：旁白、古风、沉稳" /></label>
+        <label className="vd-consent"><input type="checkbox" checked={isDefaultNarrator} onChange={(event) => setIsDefaultNarrator(event.target.checked)} /><span>设为跨作品默认旁白（新作品一键成片自动用于旁白）</span></label>
+      </div>
+      {error ? <p className="dialog-error" role="alert">{error}</p> : null}
+      <div className="dialog-actions">
+        <button className="button secondary-button" type="button" onClick={onClose}>取消</button>
+        <button className="button primary-button" type="button" disabled={saving || !name.trim()} onClick={submit}>{saving ? <LoaderCircle size={14} className="spin" /> : <BookmarkPlus size={14} />}存入声优库</button>
+      </div>
+    </ModalShell>
+  );
+}
+
+function LockedCard({ character, lines, onReplace, onUnlock, onSaveToLibrary }) {
   const [open, setOpen] = useState(false);
   const voice = character.voice;
   const stale = staleLineCount(lines, character);
@@ -215,7 +270,11 @@ function LockedCard({ character, lines, onReplace, onUnlock }) {
       <PlayButton id={`ref:${character.id}:${voice.referenceId}`} url={voice.refAudioUrl} label="参考音频" />
       <button className="vd-details-toggle" type="button" aria-expanded={open} aria-controls={`vd-details-${character.id}`} onClick={() => setOpen((value) => !value)}><ChevronDown size={13} aria-hidden="true" />详情</button>
       {open ? <dl className="vd-details" id={`vd-details-${character.id}`}><div><dt>参考音频 referenceId</dt><dd><code>{voice.referenceId}</code></dd></div><div><dt>音频指纹</dt><dd><code>{voice.audioHash}</code></dd></div>{voice.seed !== null && voice.seed !== undefined ? <div><dt>seed</dt><dd><code>{voice.seed}</code><small className="seed-tag">{SEED_TOOLTIP}</small></dd></div> : null}</dl> : null}
-      <div className="vd-locked-actions"><button className="button secondary-button" type="button" onClick={onReplace}><Sparkles size={13} />更换参考音色</button>{onUnlock ? <button className="button ghost-button" type="button" onClick={onUnlock}>解除锁定</button> : null}</div>
+      <div className="vd-locked-actions">
+        <button className="button secondary-button" type="button" onClick={onReplace}><Sparkles size={13} />更换参考音色</button>
+        {onSaveToLibrary ? <button className="button secondary-button" type="button" onClick={onSaveToLibrary}><BookmarkPlus size={13} />存入声优库</button> : null}
+        {onUnlock ? <button className="button ghost-button" type="button" onClick={onUnlock}>解除锁定</button> : null}
+      </div>
     </section>
   );
 }
@@ -225,6 +284,8 @@ export function VoiceDesignPanel({ character, characters, lines, draft, actions,
   const [tab, setTab] = useState('describe');
   const [replacing, setReplacing] = useState(false);
   const [dialog, setDialog] = useState(null);
+  const [saveLibraryOpen, setSaveLibraryOpen] = useState(false);
+  const [libraryRefresh, setLibraryRefresh] = useState(0);
   const [undo, setUndo] = useState(null);
   const nameOf = (id) => characters.find((item) => item.id === id)?.name || id;
   const connected = breeze.status.state !== 'disconnected';
@@ -263,17 +324,35 @@ export function VoiceDesignPanel({ character, characters, lines, draft, actions,
     const result = await chainApi.uploadReference(character.id, { projectId, file, transcript, description: draft?.description || '' });
     applyLock(lockedVoice({ result: { durationSec, ...result, audioUrl: result.audioUrl || '' }, previous: character.voice, transcript, source: 'uploaded' }), result.warnings);
   } });
+  const lockLibraryVoice = (voice) => setDialog({ mode: 'lock', versionLabel: `声优「${voice.name}」`, run: async () => {
+    const result = await chainApi.lockLibraryReference(character.id, { projectId, libraryVoiceId: voice.id });
+    applyLock(lockedVoice({
+      result: { durationSec: Number.isFinite(voice.durationMs) ? voice.durationMs / 1000 : null, f0Hz: voice.f0Hz, ...result, audioUrl: result.audioUrl || voice.audioUrl },
+      draft: { description: voice.description || '' },
+      previous: character.voice,
+      transcript: voice.transcript,
+      source: voice.source === 'upload' ? 'uploaded' : 'designed',
+    }), result.warnings);
+  } });
   const unlock = () => setDialog({ mode: 'unlock', run: async () => {
     await chainApi.unlockReference(character.id, { projectId });
     const previous = character.voice;
     onApplyVoice(character.id, null, [previous, ...history.filter((item) => item.referenceId !== previous.referenceId)]);
-    setUndo({ text: `已解除${character.name}的参考音色`, previous, history });
+    setUndo({ text: `已解除${character.name}的参考音色`, previous, history, canUndo: chainApi.capabilities.referenceHistory });
   } });
   const restore = async (version) => {
     try {
       const result = await chainApi.relockReference(character.id, { projectId, referenceId: version.referenceId });
-      applyLock({ ...version, audioHash: result.audioHash || version.audioHash, lockedAt: new Date().toISOString() });
+      applyLock({ ...version, audioHash: result.audioHash || version.audioHash, f0Hz: result.f0Hz ?? version.f0Hz ?? null, lockedAt: new Date().toISOString() });
     } catch (failure) { onToast(failure.message); }
+  };
+
+  const tabItems = [['describe', '用描述生成'], ['upload', '上传录音'], ['library', '从声优库选用']];
+  const moveTab = (delta) => {
+    const index = tabItems.findIndex(([id]) => id === tab);
+    const next = tabItems[(index + delta + tabItems.length) % tabItems.length][0];
+    setTab(next);
+    document.getElementById(`vd-tab-${next}`)?.focus();
   };
 
   return (
@@ -282,16 +361,18 @@ export function VoiceDesignPanel({ character, characters, lines, draft, actions,
       {breeze.status.state === 'connected' ? <p className="breeze-online"><Wifi size={12} aria-hidden="true" />本地 Breeze · {breeze.status.label}</p> : null}
       {undo ? <div className="vd-undo" role="status"><span>{undo.text}</span>{undo.hints?.map((hint) => <small key={hint} className="vd-soft-hint">{hint}</small>)}{undo.canUndo ? <button className="button ghost-button" type="button" onClick={doUndo}><RotateCcw size={13} />撤销</button> : null}</div> : null}
       {!locked && character.voiceAutoError ? <div className="vd-auto-error" role="status"><strong>未设计</strong><span>自动设计没成功 · 原因：{String(character.voiceAutoError).replace(/^自动设计没成功[:：]\s*/, '')}</span></div> : null}
-      {locked && !replacing ? <LockedCard character={character} lines={lines} onReplace={() => setReplacing(true)} onUnlock={chainApi.capabilities.unlockReference ? unlock : null} /> : (
+      {locked && !replacing ? <LockedCard character={character} lines={lines} onReplace={() => setReplacing(true)} onSaveToLibrary={() => setSaveLibraryOpen(true)} onUnlock={chainApi.capabilities.unlockReference ? unlock : null} /> : (
         <>
           {locked ? <div className="vd-replacing"><span>正在更换参考音色，锁定新的一版之前，台词继续用第 {character.voice.version || 1} 版。</span><button className="button ghost-button" type="button" onClick={() => setReplacing(false)}>不换了</button></div> : null}
           <div className="vd-tabs" role="tablist" aria-label="参考音色来源">
-            {[['describe', '用描述生成'], ['upload', '上传录音']].map(([id, label]) => <button key={id} type="button" role="tab" id={`vd-tab-${id}`} aria-selected={tab === id} aria-controls={`vd-panel-${id}`} tabIndex={tab === id ? 0 : -1} className={tab === id ? 'is-active' : ''} onClick={() => setTab(id)} onKeyDown={(event) => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { const next = tab === 'describe' ? 'upload' : 'describe'; setTab(next); document.getElementById(`vd-tab-${next}`)?.focus(); } }}>{label}</button>)}
+            {tabItems.map(([id, label]) => <button key={id} type="button" role="tab" id={`vd-tab-${id}`} aria-selected={tab === id} aria-controls={`vd-panel-${id}`} tabIndex={tab === id ? 0 : -1} className={tab === id ? 'is-active' : ''} onClick={() => setTab(id)} onKeyDown={(event) => { if (event.key === 'ArrowRight') moveTab(1); else if (event.key === 'ArrowLeft') moveTab(-1); }}>{label}</button>)}
           </div>
           <div role="tabpanel" id={`vd-panel-${tab}`} aria-labelledby={`vd-tab-${tab}`}>
             {tab === 'describe'
               ? <DescribeTab character={character} draft={draft} actions={actions} canGenerate={connected} generating={generating} testLines={testLines} nameOf={nameOf} onLockTake={lockTake} focusToken={focusToken} />
-              : <UploadTab character={character} onLockUpload={lockUpload} />}
+              : tab === 'upload'
+                ? <UploadTab character={character} onLockUpload={lockUpload} />
+                : <VoiceLibraryTab character={character} canLock={connected} onLockLibraryVoice={lockLibraryVoice} onToast={onToast} refreshToken={libraryRefresh} />}
           </div>
         </>
       )}
@@ -303,6 +384,7 @@ export function VoiceDesignPanel({ character, characters, lines, draft, actions,
       ) : null}
       <p className="license-note">{BREEZE_LICENSE_FULL}</p>
       {dialog ? <LockDialog mode={dialog.mode} roleId={character.id} roleName={character.name} projectId={projectId} lines={lines} versionLabel={dialog.versionLabel} onConfirm={dialog.run} onClose={() => setDialog(null)} /> : null}
+      {saveLibraryOpen ? <SaveLibraryDialog character={character} projectId={projectId} onSaved={(voice) => { setLibraryRefresh(Date.now()); onToast(`已将「${voice.name}」存入个人声优库${voice.isDefaultNarrator ? '（并设为默认旁白）' : ''}`); }} onClose={() => setSaveLibraryOpen(false)} /> : null}
     </div>
   );
 }

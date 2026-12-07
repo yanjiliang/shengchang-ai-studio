@@ -1,7 +1,8 @@
-import { Archive, Check, ChevronDown, CloudCheck, FileUp, FolderPlus, Play, Sparkles } from 'lucide-react';
+import { Archive, Check, ChevronDown, CloudCheck, FileUp, FolderKanban, FolderPlus, Play, Sparkles } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
 const titles = {
+  projects: ['本地工作区', '作品管理中心'],
   studio: ['场景制作', '导演工作台'],
   voices: ['作品资产', '角色音色'],
   sounds: ['作品资产', '声音素材'],
@@ -10,7 +11,7 @@ const titles = {
   settings: ['个人工作区', '生成设置'],
 };
 
-export function TopBar({ view, project, currentScene, projects, onSelectProject, onCreateProject, onArchiveProject, onGenerate, onReview, onImportNovel, generating, canReview, saveState }) {
+export function TopBar({ view, project, currentScene, projects, onSelectProject, onCreateProject, onArchiveProject, onOpenProjects = null, onGenerate, onReview, onImportNovel, generating, canReview, saveState }) {
   const [projectsOpen, setProjectsOpen] = useState(false);
   const menuAnchor = useRef(null);
   useEffect(() => {
@@ -31,7 +32,7 @@ export function TopBar({ view, project, currentScene, projects, onSelectProject,
           <span className="project-name">{project?.name || '选择作品'}</span>
           <ChevronDown size={14} aria-hidden="true" />
         </button>
-        {projectsOpen ? <div className="project-menu"><div className="project-menu-title">本地作品</div>{projects.map((item) => <button type="button" key={item.id} onClick={() => { onSelectProject(item.id); setProjectsOpen(false); }}><span><strong>{item.name}</strong><small>{item.sceneCount} 个场景 · {item.genre || '未分类'}</small></span>{item.id === project?.id ? <Check size={14} /> : null}</button>)}<button className="new-project-menu-item" type="button" onClick={() => { onCreateProject(); setProjectsOpen(false); }}><FolderPlus size={15} />新建作品</button>{project ? <button className="new-project-menu-item is-danger" type="button" onClick={() => { onArchiveProject(project); setProjectsOpen(false); }}><Archive size={15} />归档当前作品</button> : null}</div> : null}
+        {projectsOpen ? <div className="project-menu"><div className="project-menu-title">本地作品</div>{projects.map((item) => <button type="button" key={item.id} onClick={() => { onSelectProject(item.id); setProjectsOpen(false); }}><span><strong>{item.name}</strong><small>{item.sceneCount} 个场景 · {item.genre || '未分类'}</small></span>{item.id === project?.id ? <Check size={14} /> : null}</button>)}<button className="new-project-menu-item" type="button" onClick={() => { onCreateProject(); setProjectsOpen(false); }}><FolderPlus size={15} />新建作品</button>{onOpenProjects ? <button className="new-project-menu-item" type="button" onClick={() => { onOpenProjects(); setProjectsOpen(false); }}><FolderKanban size={15} />作品中心与磁盘清理…</button> : null}{project ? <button className="new-project-menu-item is-danger" type="button" onClick={() => { onArchiveProject(project); setProjectsOpen(false); }}><Archive size={15} />归档当前作品</button> : null}</div> : null}
       </div>
       <span className="crumb-separator">/</span>
       <span className="top-crumb">{group}</span>

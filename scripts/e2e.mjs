@@ -233,8 +233,43 @@ check('all chapters marked imported', savedBookState.importedCount === 2 && save
 const bookProjectState = (await call(`/api/projects/${bookProject.id}`)).payload;
 check('book scenes appended in chapter order', bookProjectState.state.scenes.length === 2 && bookProjectState.state.scenes[0].title.includes('第一章 山门') && bookProjectState.state.scenes[1].title.includes('第二章 夜雨'), bookProjectState.state.scenes.map((scene) => scene.title).join(' / '));
 check('book sourceText accumulates chapters', bookProjectState.sourceText.includes('第一章 山门') && bookProjectState.sourceText.includes('第二章 夜雨'));
+// 13c. Track 2: chapter in-place reanalyze, episode auto-grouping & export, project hub & storage cleanup.
+const reanalyzeCh0 = await call(`/api/book-imports/${bookId}/chapters/0/reanalyze`, { method: 'POST', body: JSON.stringify({}) });
+check('book chapter reanalyze accepted', reanalyzeCh0.status === 202 && reanalyzeCh0.payload.reanalyze === true, reanalyzeCh0.payload.error || '');
+const reanalyzeTask = await waitForTask(reanalyzeCh0.payload.taskId);
+check('book chapter reanalyze replaces scenes in-place', reanalyzeTask.status === 'completed' && reanalyzeTask.result?.replaced === true && reanalyzeTask.result?.replacedSceneCount === 1, reanalyzeTask.error || reanalyzeTask.message);
+const afterReanalyzeProject = (await call(`/api/projects/${bookProject.id}`)).payload;
+check('book chapter reanalyze keeps second chapter scene intact', afterReanalyzeProject.state.scenes.length === 2 && afterReanalyzeProject.state.scenes[1].id === bookProjectState.state.scenes[1].id);
 const deletedBook = await call(`/api/book-imports/${bookId}`, { method: 'DELETE' });
 check('book import record can be deleted', deletedBook.status === 200);
+
+const autoGrouped = await call(`/api/projects/${projectId}/episodes/auto-group`, { method: 'POST', body: JSON.stringify({ mode: 'by-count', scenesPerEpisode: 1 }) });
+check('episodes auto-group succeeds', autoGrouped.status === 200 && autoGrouped.payload.episodes?.length >= 1, JSON.stringify(autoGrouped.payload));
+const firstEpisodeId = autoGrouped.payload.episodes[0].id;
+const epPrecheck = await call(`/api/projects/${projectId}/export-precheck?episodeId=${encodeURIComponent(firstEpisodeId)}`);
+check('episode export-precheck scopes to episode', epPrecheck.status === 200 && epPrecheck.payload.episodeId === firstEpisodeId);
+const epExport = await call(`/api/projects/${projectId}/export-episode`, { method: 'POST', body: JSON.stringify({ episodeId: firstEpisodeId }) });
+check('episode export accepted', epExport.status === 202 && Boolean(epExport.payload.id), epExport.payload.error || '');
+const epExportTask = await waitForTask(epExport.payload.id);
+check('episode export completes with episode metadata', epExportTask.status === 'completed' && epExportTask.result?.scope === 'episode' && epExportTask.result?.episodeId === firstEpisodeId, epExportTask.error || epExportTask.message);
+const exportsHistory = await call(`/api/projects/${projectId}/exports`);
+check('project export history lists full and episode exports', exportsHistory.status === 200 && exportsHistory.payload.exports?.some((item) => item.scope === 'episode' && item.episodeId === firstEpisodeId && item.fileExists));
+
+const renamedBookProject = await call(`/api/projects/${bookProject.id}`, { method: 'PATCH', body: JSON.stringify({ name: '重命名测试作品', genre: '古风' }) });
+check('project metadata rename succeeds', renamedBookProject.status === 200 && renamedBookProject.payload.name === '重命名测试作品');
+const archivedBookProject = await call(`/api/projects/${bookProject.id}`, { method: 'DELETE' });
+check('project archive succeeds', archivedBookProject.status === 200 && archivedBookProject.payload.permanent === false);
+const withArchivedList = await call('/api/projects?includeArchived=1');
+check('includeArchived returns archived project', withArchivedList.payload.projects?.some((item) => item.id === bookProject.id && item.archived === true));
+const restoredBookProject = await call(`/api/projects/${bookProject.id}/restore`, { method: 'POST' });
+check('archived project can be restored', restoredBookProject.status === 200 && restoredBookProject.payload.archived === false);
+const purgedBookProject = await call(`/api/projects/${bookProject.id}?permanent=1`, { method: 'DELETE' });
+check('project can be permanently deleted', purgedBookProject.status === 200 && purgedBookProject.payload.permanent === true);
+
+const storageSummary = await call('/api/storage/summary');
+check('storage summary reports total and reclaimable bytes', storageSummary.status === 200 && typeof storageSummary.payload.totalBytes === 'number' && typeof storageSummary.payload.reclaimableBytes === 'number');
+const storageCleaned = await call('/api/storage/cleanup', { method: 'POST', body: JSON.stringify({ clearUnreferencedCache: true, clearPreviews: true, clearOrphanMedia: true }) });
+check('storage safe cleanup completes', storageCleaned.status === 200 && typeof storageCleaned.payload.freedBytes === 'number');
 
 // 13b. voice-consistency endpoints: voice-drift check, character merge, and global voice library.
 const driftCheck = await call(`/api/projects/${projectId}/voice-drift/check`, { method: 'POST', body: JSON.stringify({}) });

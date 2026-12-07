@@ -14,8 +14,10 @@ import { Inspector } from './components/studio/Inspector';
 import { SceneCanvas } from './components/studio/SceneCanvas';
 import { SceneSidebar } from './components/studio/SceneSidebar';
 import { SoundPicker } from './components/studio/SoundPicker';
+import { ReanalyzeSceneDialog } from './components/studio/ReanalyzeSceneDialog';
 // 工作台（studio）之外的视图按需加载，首屏只打包剧本工作台。
 const lazyView = (load, name) => lazy(() => load().then((module) => ({ default: module[name] })));
+const ProjectsView = lazyView(() => import('./components/views/ProjectsView'), 'ProjectsView');
 const QualityView = lazyView(() => import('./components/views/QualityView'), 'QualityView');
 const SettingsView = lazyView(() => import('./components/views/SettingsView'), 'SettingsView');
 const SoundsView = lazyView(() => import('./components/views/SoundsView'), 'SoundsView');
@@ -57,6 +59,7 @@ function App() {
   const [view, setView] = useState('studio');
   const [productionInitialTab, setProductionInitialTab] = useState('mix');
   const [reviewInitialFilter, setReviewInitialFilter] = useState('all');
+  const [reanalyzeSceneTarget, setReanalyzeSceneTarget] = useState(null);
   const [projects, setProjects] = useState([]);
   const [project, setProject] = useState(null);
   const [currentSceneId, setCurrentSceneId] = useState(null);
@@ -340,13 +343,92 @@ function App() {
   };
   const playLine = (line) => { const url = line.audioUrl || line.assetUrl; if (!url) setToast('请先生成或绑定实际音频'); else { setRequestedLineId(null); window.setTimeout(() => setRequestedLineId(line.id), 0); } };
 
-  // 按服务端保存的章节记录逐章导入；已导入的章节由 ChapterPicker 过滤掉，
+  // 单章可控重拆：原地替换指定章节场景，完整保留所有角色已锁定参考音与其他章节音频。
+  const reanalyzeBookChapter = async ({ bookId, chapterIndex, chapterTitle = '', text, charCount = 0 }) => {
+    if (!project) return;
+    if (!llmReady(config)) {
+      if (await openDialog({ type: 'confirm', message: LLM_IMPORT_BLOCKED, detail: '在「设置 · 文本模型」里填好地址和模型名（服务需要的话再填 Key），点「测试连接」通过后再重拆。', confirmLabel: '去设置' })) setView('settings');
+      return;
+    }
+    const label = chapterTitle || `第 ${chapterIndex + 1} 章`;
+    try {
+      setAnalysis({ progress: 2, message: `正在重拆「${label}」（保留已锁定音色）`, slowHint: true });
+      await commitPendingSave();
+      const chunkChars = Number(config?.llmChunkChars) || 6_000;
+      const estimatedChars = typeof text === 'string' && text.length ? text.length : (charCount || chunkChars);
+      const chunkCount = Math.max(1, Math.ceil(estimatedChars / chunkChars));
+      const llmTimeoutMs = Number(config?.llmTimeoutMs) || 600_000;
+      const perChunkMs = Math.max(3.5 * 60_000, llmTimeoutMs + 60_000);
+      const queued = await api.reanalyzeBookChapter(bookId, chapterIndex, typeof text === 'string' && text.trim() ? { text } : {});
+      const completed = await waitForTask(queued.taskId, (taskState) => setAnalysis({
+        progress: Math.min(99, taskState.progress || 10),
+        message: `重拆「${label}」· ${taskState.message || '正在拆解'}`,
+        taskId: queued.taskId,
+        slowHint: true,
+      }), { timeoutMs: chunkCount * perChunkMs });
+      await refreshProjects(project.id);
+      setTaskRefreshToken(Date.now());
+      setToast(completed.message || `「${label}」重拆完成`);
+    } catch (error) {
+      setToast(`重拆「${label}」失败：${error.message}`);
+      throw error;
+    } finally {
+      setAnalysis(null);
+    }
+  };
+
+  // 单场可控重拆：原地替换指定场景，完整保留所有角色已锁定参考音与其他场景音频。
+  const reanalyzeSceneById = async (sceneId, { text, title = '' }) => {
+    if (!project) return;
+    if (!llmReady(config)) {
+      if (await openDialog({ type: 'confirm', message: LLM_IMPORT_BLOCKED, detail: '在「设置 · 文本模型」里填好地址和模型名（服务需要的话再填 Key），点「测试连接」通过后再重拆。', confirmLabel: '去设置' })) setView('settings');
+      return;
+    }
+    const scene = scenes.find((item) => item.id === sceneId);
+    const label = scene?.title || '当前场景';
+    try {
+      setAnalysis({ progress: 2, message: `正在重拆「${label}」（保留已锁定音色）`, slowHint: true });
+      await commitPendingSave();
+      const chunkChars = Number(config?.llmChunkChars) || 6_000;
+      const chunkCount = Math.max(1, Math.ceil(String(text || '').length / chunkChars));
+      const llmTimeoutMs = Number(config?.llmTimeoutMs) || 600_000;
+      const perChunkMs = Math.max(3.5 * 60_000, llmTimeoutMs + 60_000);
+      const queued = await api.reanalyzeScene(project.id, sceneId, { text, title });
+      const completed = await waitForTask(queued.taskId, (taskState) => setAnalysis({
+        progress: Math.min(99, taskState.progress || 10),
+        message: `重拆「${label}」· ${taskState.message || '正在拆解'}`,
+        taskId: queued.taskId,
+        slowHint: true,
+      }), { timeoutMs: chunkCount * perChunkMs });
+      await refreshProjects(project.id);
+      setTaskRefreshToken(Date.now());
+      setToast(completed.message || `「${label}」重拆完成`);
+    } catch (error) {
+      setToast(`重拆「${label}」失败：${error.message}`);
+      throw error;
+    } finally {
+      setAnalysis(null);
+    }
+  };
+
+  // 按服务端保存的章节记录逐章导入；已导入的章节支持点击「重拆本章」原地重拆并保留已锁定音色，
   // 每章完成后服务端会把 imported_at 写回 book_chapters，下次可以直接续传。
   const importBookRecord = async (book) => {
     if (!book) return;
-    if (book.remainingCount === 0) { setToast('这本书的章节已经全部导入过了'); return; }
-    const selection = await openChapterPicker({ chapters: book.chapters, fileName: book.filename, hasScenes: (state.scenes || []).length > 0 });
+    const selection = await openChapterPicker({ bookId: book.id, chapters: book.chapters, fileName: book.filename, hasScenes: (state.scenes || []).length > 0 });
     if (!selection) return;
+    if (selection.reanalyzeChapter) {
+      const chapter = selection.reanalyzeChapter;
+      const label = chapter.title || `第 ${chapter.index + 1} 章`;
+      if (!(await openDialog({
+        type: 'confirm',
+        message: `重拆「${label}」？`,
+        detail: '将原地替换本章对应的场景并重新拆解剧本；全部角色已锁定的参考音色与其他章节音频将完整保留。',
+        confirmLabel: '开始重拆',
+      }))) return;
+      await reanalyzeBookChapter({ bookId: book.id, chapterIndex: chapter.index, chapterTitle: label, charCount: chapter.charCount }).catch(() => {});
+      return;
+    }
     const indexes = selection.indexes || [];
     if (!indexes.length) return;
     const chaptersByIndex = new Map(book.chapters.map((chapter) => [chapter.index, chapter]));
@@ -480,6 +562,29 @@ function App() {
     setReviewInitialFilter('drift');
     setView('production');
   };
+  const openEpisodesView = () => {
+    setProductionInitialTab('episodes');
+    setView('production');
+  };
+  const saveProjectEpisodes = async (episodes) => {
+    if (!project) return;
+    try {
+      await commitPendingSave();
+      const result = await api.saveEpisodes(project.id, episodes);
+      if (result.project) setProject(result.project);
+      else await refreshProjects(project.id);
+    } catch (error) { setToast(error.message); }
+  };
+  const autoGroupProjectEpisodes = async (options) => {
+    if (!project) return;
+    try {
+      await commitPendingSave();
+      const result = await api.autoGroupEpisodes(project.id, options);
+      if (result.project) setProject(result.project);
+      else await refreshProjects(project.id);
+      setToast(`已自动划分为 ${result.episodes?.length || 0} 集`);
+    } catch (error) { setToast(error.message); }
+  };
   // 审听修句改的台词可能不在当前场景。
   const updateAnyLine = (lineId, patch) => persistState({ ...state, scenes: scenes.map((scene) => scene.lines?.some((line) => line.id === lineId) ? { ...scene, lines: scene.lines.map((line) => line.id === lineId ? { ...line, ...normalizeLinePatch(patch) } : line) } : scene) });
   const updateDictionary = (pronunciationDictionary) => persistState({ ...state, pronunciationDictionary });
@@ -560,11 +665,11 @@ function App() {
   // (soft delete), and countProjects still counts them so a reseed never
   // duplicates the sample into an install that simply archived everything.
   const archiveProjectById = async (target) => {
-    if (!target) return;
-    if ((analysis || generation) && target.id === project?.id) { setToast('当前作品有任务进行中，完成或取消后再归档'); return; }
-    if (!(await openDialog({ type: 'confirm', message: `归档作品「${target.name}」？`, detail: '它会从列表移除，数据仍保留在本地数据库。', confirmLabel: '归档' }))) return;
+    if (!target) return false;
+    if ((analysis || generation) && target.id === project?.id) { setToast('当前作品有任务进行中，完成或取消后再归档'); return false; }
+    if (!(await openDialog({ type: 'confirm', message: `归档作品「${target.name}」？`, detail: '它会从列表移除，数据仍保留在本地数据库，随时可在「作品中心」恢复。', confirmLabel: '归档' }))) return false;
     try {
-      await commitPendingSave();
+      if (target.id === project?.id) await commitPendingSave();
       await api.archiveProject(target.id);
       const remaining = projects.filter((item) => item.id !== target.id);
       setProjects(remaining);
@@ -573,7 +678,46 @@ function App() {
         else setProject(null);
       }
       setToast(`已归档「${target.name}」`);
+      return true;
+    } catch (error) { setToast(error.message); return false; }
+  };
+  const renameProjectById = async (projectId, patch) => {
+    if (projectId === project?.id) await commitPendingSave();
+    const updated = await api.updateProjectMeta(projectId, patch);
+    setProjects((current) => current.map((item) => (item.id === projectId ? { ...item, name: updated.name, genre: updated.genre } : item)));
+    if (projectId === project?.id) setProject(updated);
+    setToast(`已更新作品「${updated.name}」`);
+    return updated;
+  };
+  const restoreProjectById = async (target) => {
+    if (!target) return;
+    try {
+      const restored = await api.restoreProject(target.id);
+      await refreshProjects(project?.id || restored.id);
+      setToast(`已恢复作品「${restored.name}」`);
     } catch (error) { setToast(error.message); }
+  };
+  const deleteProjectPermanentlyById = async (target) => {
+    if (!target) return false;
+    if ((analysis || generation) && target.id === project?.id) { setToast('当前作品有任务进行中，完成或取消后再删除'); return false; }
+    if (!(await openDialog({
+      type: 'confirm',
+      message: `彻底删除作品「${target.name}」？`,
+      detail: '作品数据、任务记录、书籍导入进度及该作品独占的导出成片将被永久移除且不可恢复（个人声优库与其他作品不受影响）。',
+      confirmLabel: '彻底删除',
+    }))) return false;
+    try {
+      if (target.id === project?.id) await commitPendingSave();
+      await api.deleteProjectPermanently(target.id);
+      const remaining = projects.filter((item) => item.id !== target.id);
+      setProjects(remaining);
+      if (target.id === project?.id) {
+        if (remaining.length) await refreshProjects(remaining[0].id);
+        else setProject(null);
+      }
+      setToast(`已彻底删除作品「${target.name}」`);
+      return true;
+    } catch (error) { setToast(error.message); return false; }
   };
   const bindAsset = (asset, line) => { updateLine(line.id, { assetUrl: asset.url, assetName: asset.name, assetId: asset.id, assetAuto: undefined }); setToast(`已将「${asset.name}」绑定到「${line.text?.slice(0, 18) || line.label}」`); };
   // Unbind keeps the audio file and library entry: only the event's reference
@@ -640,22 +784,35 @@ function App() {
       if (found.length) setExportFailure((current) => current?.missing ? { ...current, lines: found } : current);
     }).catch(() => {});
   };
-  const exportEpisode = async () => {
+  const exportEpisode = async (options = {}) => {
+    const episodeId = typeof options?.episodeId === 'string' ? options.episodeId : '';
+    const episodeTitle = typeof options?.title === 'string' ? options.title : '';
     if (exportLock.locked) { setToast(EXPORT_LOCK_TEXT); return; }
-    if (!scenes.some((scene) => scene.lines.some((line) => line.type === 'dialogue' && line.audioUrl))) { setToast('整部作品还没有可导出的对白音频'); return; }
+    const scopedScenes = episodeId
+      ? (() => {
+        const ep = (state.episodes || []).find((item) => item.id === episodeId);
+        const ids = new Set(ep?.sceneIds || []);
+        return scenes.filter((scene) => ids.has(scene.id));
+      })()
+      : scenes;
+    if (!scopedScenes.some((scene) => scene.lines.some((line) => line.type === 'dialogue' && line.audioUrl))) {
+      setToast(episodeId ? `分集「${episodeTitle || '本集'}」还没有可导出的对白音频` : '整部作品还没有可导出的对白音频');
+      return;
+    }
     setExporting(true);
     setExportFailure(null);
     try {
       await commitPendingSave();
-      const task = await api.exportEpisode(project.id);
+      const task = await api.exportEpisode(project.id, episodeId ? { episodeId } : {});
       setTaskRefreshToken(Date.now());
       // Progress renders in the tasks tab; toasts stay for terminal states
       // only — a per-percent toast used to overwrite every other message.
       const completed = await waitForTask(task.id, () => setTaskRefreshToken(Date.now()));
       downloadMedia(completed.result.url, completed.result.name);
       if (completed.result.attributionUrl) downloadMedia(completed.result.attributionUrl, decodeURIComponent(completed.result.attributionUrl.split('/').pop()));
-      setToast(`整集已导出：${completed.result.sceneCount} 场 · ${formatDuration(completed.result.durationMs)}${exportOnlyDialogue(scenes) ? ` · ${EXPORT_ONLY_DIALOGUE}` : ''}`);
-    } catch (error) { showExportFailure(error, exportEpisode); }
+      const label = completed.result.episodeTitle ? `分集「${completed.result.episodeTitle}」` : '整集';
+      setToast(`${label}已导出：${completed.result.sceneCount} 场 · ${formatDuration(completed.result.durationMs)}${exportOnlyDialogue(scopedScenes) ? ` · ${EXPORT_ONLY_DIALOGUE}` : ''}`);
+    } catch (error) { showExportFailure(error, () => exportEpisode(options)); }
     finally { setExporting(false); setTaskRefreshToken(Date.now()); }
   };
 
@@ -775,12 +932,38 @@ function App() {
   // offending line in the studio. The weighting math lives in lib/quality.js.
   const qualityReport = useMemo(() => buildQualityReport(currentScene, engineVoiceMap, mediaReport), [currentScene, engineVoiceMap, mediaReport]);
 
+  const openProjectFromHub = async (projectId) => {
+    if (projectId !== project?.id) await selectProject(projectId);
+    setView('studio');
+  };
+
   if (!project) {
+    if (!loading && view === 'projects') {
+      return (
+        <BootShell view={view} onViewChange={setView}>
+          <Suspense fallback={<ViewLoading />}>
+            <ProjectsView
+              currentProjectId=""
+              onOpenProject={openProjectFromHub}
+              onCreateProject={async () => { await createProject(); setView('studio'); }}
+              onRenameProject={renameProjectById}
+              onArchiveProject={archiveProjectById}
+              onRestoreProject={restoreProjectById}
+              onDeleteProjectPermanently={deleteProjectPermanentlyById}
+              onToast={setToast}
+              refreshToken={projectRefreshToken}
+            />
+          </Suspense>
+          <Toast message={toast} />
+          {dialog ? <Dialog request={dialog} onDone={closeDialog} /> : null}
+        </BootShell>
+      );
+    }
     // Three dead-ends each with their own exit; the worst used to be a
     // finished load with projects present but none openable, which sat on
     // the loading screen forever.
     if (!loading && projects.length === 0) {
-      return <BootShell view={view} onViewChange={setView}><WelcomeScreen onCreate={createProject} /><Toast message={toast} />{dialog ? <Dialog request={dialog} onDone={closeDialog} /> : null}</BootShell>;
+      return <BootShell view={view} onViewChange={setView}><WelcomeScreen onCreate={createProject} onOpenProjects={() => setView('projects')} /><Toast message={toast} />{dialog ? <Dialog request={dialog} onDone={closeDialog} /> : null}</BootShell>;
     }
     if (!loading && projects.length > 0) {
       const retry = () => refreshProjects(projects[0].id).catch((error) => setToast(error.message));
@@ -790,14 +973,15 @@ function App() {
   }
   const activeProgress = analysis || generation;
   let content;
-  if (view === 'studio') content = currentScene ? <StudioLayout project={project} scenes={scenes} currentScene={currentScene} mediaReport={mediaReport} characters={state.characters || []} selectedLineId={selectedLineId} onSelectLine={setSelectedLineId} onUpdateLine={updateLine} onUpdateScene={updateScene} onSceneChange={changeScene} onImportNovel={importNovel} onAddScene={addScene} onDeleteScene={deleteScene} onRegenerate={regenerateLine} onPlayLine={playLine} onAddLine={addLine} onDeleteLine={deleteLine} onAcquireSound={setPickerLine} onUnbindSound={unbindAsset} activeProgress={activeProgress} onCancelTask={cancelActiveTask} voiceMap={engineVoiceMap} configProvider={config?.provider} config={config} onOpenVoices={() => setView('voices')} onLabGenerate={runDirectionLab} labResult={labResult} labGenerating={Boolean(generation)} /> : <div className="empty-project"><BrandSignature /><h2>{project.name}</h2><p>{analysis ? `${analysis.message} · ${analysis.progress}%` : '还没有场景。导入 TXT / EPUB / DOCX / Markdown / HTML 小说后，会自动拆解角色、对白、旁白、声音事件和场景结构。'}</p>{analysis?.slowHint ? <p className="analysis-wait-hint">文本模型生成中，可能需要几分钟；如果经常超时，请把 llmTimeoutMs 调大或换更快的模型。</p> : null}{analysis ? <button className="button secondary-button" type="button" onClick={cancelActiveTask}>取消拆解</button> : <><button className="button primary-button" type="button" onClick={importNovel}>导入小说并拆解</button><button className="button secondary-button" type="button" onClick={addScene}>手动新建场景</button></>}</div>;
+  if (view === 'projects') content = <ProjectsView currentProjectId={project.id} onOpenProject={openProjectFromHub} onCreateProject={async () => { await createProject(); setView('studio'); }} onRenameProject={renameProjectById} onArchiveProject={archiveProjectById} onRestoreProject={restoreProjectById} onDeleteProjectPermanently={deleteProjectPermanentlyById} onToast={setToast} refreshToken={projectRefreshToken + taskRefreshToken} />;
+  else if (view === 'studio') content = currentScene ? <StudioLayout project={project} scenes={scenes} currentScene={currentScene} mediaReport={mediaReport} characters={state.characters || []} selectedLineId={selectedLineId} onSelectLine={setSelectedLineId} onUpdateLine={updateLine} onUpdateScene={updateScene} onSceneChange={changeScene} onImportNovel={importNovel} onAddScene={addScene} onDeleteScene={deleteScene} onReanalyzeScene={setReanalyzeSceneTarget} onOpenEpisodes={openEpisodesView} onRegenerate={regenerateLine} onPlayLine={playLine} onAddLine={addLine} onDeleteLine={deleteLine} onAcquireSound={setPickerLine} onUnbindSound={unbindAsset} activeProgress={activeProgress} onCancelTask={cancelActiveTask} voiceMap={engineVoiceMap} configProvider={config?.provider} config={config} onOpenVoices={() => setView('voices')} onLabGenerate={runDirectionLab} labResult={labResult} labGenerating={Boolean(generation)} /> : <div className="empty-project"><BrandSignature /><h2>{project.name}</h2><p>{analysis ? `${analysis.message} · ${analysis.progress}%` : '还没有场景。导入 TXT / EPUB / DOCX / Markdown / HTML 小说后，会自动拆解角色、对白、旁白、声音事件和场景结构。'}</p>{analysis?.slowHint ? <p className="analysis-wait-hint">文本模型生成中，可能需要几分钟；如果经常超时，请把 llmTimeoutMs 调大或换更快的模型。</p> : null}{analysis ? <button className="button secondary-button" type="button" onClick={cancelActiveTask}>取消拆解</button> : <><button className="button primary-button" type="button" onClick={importNovel}>导入小说并拆解</button><button className="button secondary-button" type="button" onClick={addScene}>手动新建场景</button></>}</div>;
   else if (view === 'voices') content = <VoicesView characters={state.characters || []} voiceReferences={state.voiceReferences || {}} voiceReferenceHistory={state.voiceReferenceHistory || {}} voiceMap={state.voiceMap || {}} voiceDesignConfig={config} onDesignVoice={designVoice} onSetVoice={setVoice} onUpdateCharacter={updateCharacter} onMergeCharacter={mergeCharacters} onToast={setToast} breeze={breezeMode ? breeze : null} scenes={scenes} projectId={project.id} voiceDrafts={voiceDrafts} onApplyVoice={applyCharacterVoice} onOpenSettings={() => setView('settings')} initialRoleId={voicesRoleId} focusRequest={voicesFocus} />;
   else if (view === 'sounds') content = <SoundsView assets={state.assets || []} builtinAssets={builtinAssets} sceneUsage={assetUsage} sceneEvents={(currentScene?.lines || []).filter((line) => line.type !== 'dialogue')} sceneTitle={currentScene?.title || ''} onUpload={uploadAsset} onBindAsset={bindAsset} onDeleteAsset={deleteAsset} onUpdateAsset={updateAsset} onToast={setToast} />;
-  else if (view === 'production') content = <ProductionView onRegenerateLines={regenerateLines} project={project} mediaReport={mediaReport} currentSceneId={currentSceneId} onSceneChange={changeScene} onUpdateLine={updateLine} onUpdateDictionary={updateDictionary} onExportScene={exportSceneById} onExportEpisode={exportEpisode} exportLocked={exportLock.locked} onOneClick={oneClick} oneClickToken={oneClickToken} oneClickTaskId={oneClickTaskId} oneClickBusy={oneClickBusy} projectRefreshToken={projectRefreshToken} onGenerateMissing={generateMissingDialogue} generating={Boolean(generation)} exporting={exporting} taskRefreshToken={taskRefreshToken} onToast={setToast} onUpdateAnyLine={updateAnyLine} onLineAccepted={() => refreshProjects(project.id)} onRefreshProject={() => refreshProjects(project.id)} onSaveNow={commitPendingSave} initialTab={productionInitialTab} initialReviewFilter={reviewInitialFilter} hideBilling={breezeMode} breezeMode={breezeMode} breeze={breezeMode ? breeze : null} onOpenStudio={() => setView('studio')} />;
+  else if (view === 'production') content = <ProductionView onRegenerateLines={regenerateLines} project={project} mediaReport={mediaReport} currentSceneId={currentSceneId} onSceneChange={changeScene} onUpdateLine={updateLine} onUpdateDictionary={updateDictionary} onSaveEpisodes={saveProjectEpisodes} onAutoGroupEpisodes={autoGroupProjectEpisodes} onExportScene={exportSceneById} onExportEpisode={exportEpisode} exportLocked={exportLock.locked} onOneClick={oneClick} oneClickToken={oneClickToken} oneClickTaskId={oneClickTaskId} oneClickBusy={oneClickBusy} projectRefreshToken={projectRefreshToken} onGenerateMissing={generateMissingDialogue} generating={Boolean(generation)} exporting={exporting} taskRefreshToken={taskRefreshToken} onToast={setToast} onUpdateAnyLine={updateAnyLine} onLineAccepted={() => refreshProjects(project.id)} onRefreshProject={() => refreshProjects(project.id)} onSaveNow={commitPendingSave} initialTab={productionInitialTab} initialReviewFilter={reviewInitialFilter} hideBilling={breezeMode} breezeMode={breezeMode} breeze={breezeMode ? breeze : null} onOpenStudio={() => setView('studio')} />;
   else if (view === 'quality') content = <QualityView report={qualityReport} stages={stages} onToast={setToast} onExport={() => exportSceneById(currentScene?.id)} onOpenProduction={() => { setProductionInitialTab('mix'); setView('production'); }} onOpenDriftReview={openDriftReview} onOpenView={setView} onLocateLine={locateLine} onOpenVoices={() => setView('voices')} onOpenSounds={() => setView('sounds')} onGenerateMissing={() => generateMissingDialogue([currentScene?.id])} onRegenerateStale={() => regenerateStaleDialogue([currentScene?.id])} generating={Boolean(generation)} exporting={exporting} exportLocked={exportLock.locked} />;
   else content = <SettingsView config={config} onSave={saveConfig} onTestLlm={api.testLlm} onToast={setToast} onReload={reloadConfig} />;
 
-  return <div className="app-shell"><AppRail view={view} onViewChange={setView} /><TopBar view={view} project={project} currentScene={currentScene} projects={projects} onSelectProject={selectProject} onCreateProject={createProject} onArchiveProject={archiveProjectById} onGenerate={generateScene} onReview={() => setReviewToken(Date.now())} onImportNovel={importNovel} generating={Boolean(activeProgress)} canReview={generatedClips.length > 0} saveState={saveState} /><div className="app-content">{outage ? <BreezeOutageBanner outage={outage} checking={breeze.checking} onRetry={retryAfterOutage} onResume={retryAfterOutage} onSettings={() => { setOutage(null); setView('settings'); }} onDismiss={() => setOutage(null)} /> : null}<Suspense fallback={<ViewLoading />}>{content}</Suspense></div>{view === 'studio' && currentScene ? <PlayerBar scene={currentScene} requestedLineId={requestedLineId} reviewToken={reviewToken} onOpenMix={() => setView('production')} onExport={() => exportSceneById(currentScene.id)} exporting={exporting} exportLocked={exportLock.locked} /> : null}{pickerLine ? <SoundPicker line={pickerLine} projectId={project.id} config={config} builtinAssets={builtinAssets} onBind={bindAsset} onUpload={uploadAndBind} onGenerate={generateSound} onClose={() => setPickerLine(null)} onToast={setToast} /> : null}{dialog ? <Dialog request={dialog} onDone={closeDialog} /> : null}{chapterPicker ? <ChapterPicker chapters={chapterPicker.chapters} fileName={chapterPicker.fileName} hasScenes={chapterPicker.hasScenes} onCancel={() => closeChapterPicker(null)} onConfirm={(value) => closeChapterPicker(value)} /> : null}{importHub ? <ImportHub books={importHub.books} onCancel={() => closeImportHub(null)} onContinue={(bookId) => closeImportHub({ action: 'continue', bookId })} onNewFile={() => closeImportHub({ action: 'file' })} onDelete={deleteBookImportRecord} /> : null}<Toast message={toast} />{exportFailure ? <ExportFailure className="export-failure-notice" text={exportFailure.text} detail={exportFailure.detail} missing={Boolean(exportFailure.missing)} lines={exportFailure.lines || []} onRegenerate={(ids) => { setExportFailure(null); regenerateLines(ids); }} onLocate={(item) => locateLine(item.lineId)} retryDisabled={exporting || exportLock.locked} onRetry={() => { const { retry } = exportFailure; setExportFailure(null); retry?.(); }} onClose={() => setExportFailure(null)} /> : null}</div>;
+  return <div className="app-shell"><AppRail view={view} onViewChange={setView} /><TopBar view={view} project={project} currentScene={currentScene} projects={projects} onSelectProject={selectProject} onCreateProject={createProject} onArchiveProject={archiveProjectById} onOpenProjects={() => setView('projects')} onGenerate={generateScene} onReview={() => setReviewToken(Date.now())} onImportNovel={importNovel} generating={Boolean(activeProgress)} canReview={generatedClips.length > 0} saveState={saveState} /><div className="app-content">{outage ? <BreezeOutageBanner outage={outage} checking={breeze.checking} onRetry={retryAfterOutage} onResume={retryAfterOutage} onSettings={() => { setOutage(null); setView('settings'); }} onDismiss={() => setOutage(null)} /> : null}<Suspense fallback={<ViewLoading />}>{content}</Suspense></div>{view === 'studio' && currentScene ? <PlayerBar scene={currentScene} requestedLineId={requestedLineId} reviewToken={reviewToken} onOpenMix={() => setView('production')} onExport={() => exportSceneById(currentScene.id)} exporting={exporting} exportLocked={exportLock.locked} /> : null}{pickerLine ? <SoundPicker line={pickerLine} projectId={project.id} config={config} builtinAssets={builtinAssets} onBind={bindAsset} onUpload={uploadAndBind} onGenerate={generateSound} onClose={() => setPickerLine(null)} onToast={setToast} /> : null}{reanalyzeSceneTarget ? <ReanalyzeSceneDialog scene={reanalyzeSceneTarget} onReanalyzeChapter={reanalyzeBookChapter} onReanalyzeScene={reanalyzeSceneById} onClose={() => setReanalyzeSceneTarget(null)} /> : null}{dialog ? <Dialog request={dialog} onDone={closeDialog} /> : null}{chapterPicker ? <ChapterPicker chapters={chapterPicker.chapters} fileName={chapterPicker.fileName} hasScenes={chapterPicker.hasScenes} onCancel={() => closeChapterPicker(null)} onConfirm={(value) => closeChapterPicker(value)} onReanalyzeChapter={(chapter) => closeChapterPicker({ reanalyzeChapter: chapter })} /> : null}{importHub ? <ImportHub books={importHub.books} onCancel={() => closeImportHub(null)} onContinue={(bookId) => closeImportHub({ action: 'continue', bookId })} onNewFile={() => closeImportHub({ action: 'file' })} onDelete={deleteBookImportRecord} /> : null}<Toast message={toast} />{exportFailure ? <ExportFailure className="export-failure-notice" text={exportFailure.text} detail={exportFailure.detail} missing={Boolean(exportFailure.missing)} lines={exportFailure.lines || []} onRegenerate={(ids) => { setExportFailure(null); regenerateLines(ids); }} onLocate={(item) => locateLine(item.lineId)} retryDisabled={exporting || exportLock.locked} onRetry={() => { const { retry } = exportFailure; setExportFailure(null); retry?.(); }} onClose={() => setExportFailure(null)} /> : null}</div>;
 }
 
 // --- Local composition helpers (props-only, no state of their own) --------
@@ -806,8 +990,8 @@ function BootShell({ view, onViewChange, children }) {
   return <div className="app-shell is-welcome"><AppRail view={view} onViewChange={onViewChange} /><div className="app-content">{children}</div></div>;
 }
 
-function WelcomeScreen({ onCreate }) {
-  return <main className="empty-project"><BrandSignature /><h2>让故事，有声有场。</h2><p>还没有作品。创建一部，或运行 <code>npm run seed</code> 导入《西游记 · 三打白骨精》示例，离线体验一键成片。</p><div className="empty-project-actions"><button className="button primary-button" type="button" onClick={onCreate}>创建第一部作品</button></div></main>;
+function WelcomeScreen({ onCreate, onOpenProjects }) {
+  return <main className="empty-project"><BrandSignature /><h2>让故事，有声有场。</h2><p>还没有作品。创建一部，查看已归档作品，或运行 <code>npm run seed</code> 导入《西游记 · 三打白骨精》示例。</p><div className="empty-project-actions"><button className="button primary-button" type="button" onClick={onCreate}>创建第一部作品</button>{onOpenProjects ? <button className="button secondary-button" type="button" onClick={onOpenProjects}>查看作品中心与归档</button> : null}</div></main>;
 }
 
 function LoadErrorScreen({ onRetry, onCreate }) {
@@ -822,11 +1006,11 @@ function LoadingScreen() {
   return <div className="app-loading" role="status"><BrandSignature /><span>正在打开本地项目数据库</span></div>;
 }
 
-function StudioLayout({ project, scenes, currentScene, mediaReport, characters, selectedLineId, onSelectLine, onUpdateLine, onUpdateScene, onSceneChange, onImportNovel, onAddScene, onDeleteScene, onRegenerate, onPlayLine, onAddLine, onDeleteLine, onAcquireSound, onUnbindSound, activeProgress, onCancelTask, voiceMap, configProvider, config, onOpenVoices, onLabGenerate, labResult, labGenerating }) {
+function StudioLayout({ project, scenes, currentScene, mediaReport, characters, selectedLineId, onSelectLine, onUpdateLine, onUpdateScene, onSceneChange, onImportNovel, onAddScene, onDeleteScene, onReanalyzeScene, onOpenEpisodes, onRegenerate, onPlayLine, onAddLine, onDeleteLine, onAcquireSound, onUnbindSound, activeProgress, onCancelTask, voiceMap, configProvider, config, onOpenVoices, onLabGenerate, labResult, labGenerating }) {
   const selectedLine = currentScene?.lines.find((line) => line.id === selectedLineId) || currentScene?.lines[0] || null;
   return (
     <div className="studio-layout">
-      <SceneSidebar project={project} scenes={scenes} currentSceneId={currentScene.id} mediaReport={mediaReport} onSceneChange={onSceneChange} onImportNovel={onImportNovel} onAddScene={onAddScene} onDeleteScene={onDeleteScene} />
+      <SceneSidebar project={project} scenes={scenes} currentSceneId={currentScene.id} mediaReport={mediaReport} onSceneChange={onSceneChange} onImportNovel={onImportNovel} onAddScene={onAddScene} onDeleteScene={onDeleteScene} onReanalyzeScene={onReanalyzeScene} onOpenEpisodes={onOpenEpisodes} />
       <SceneCanvas scene={currentScene} provider={configProvider} durationMs={mediaReport?.scenes?.find((item) => item.sceneId === currentScene.id)?.durationMs} sourceText={project.sourceText} characters={characters} selectedLineId={selectedLineId} onSelectLine={onSelectLine} onUpdateLine={onUpdateLine} onUpdateScene={onUpdateScene} onRegenerate={onRegenerate} onPlayLine={onPlayLine} onAddLine={onAddLine} onDeleteLine={onDeleteLine} onAcquireSound={onAcquireSound} generationProgress={activeProgress?.progress ?? null} generationMessage={activeProgress?.message} onCancelTask={onCancelTask} />
       <Inspector line={selectedLine} characters={characters} voiceMap={voiceMap} provider={configProvider} config={config} onUpdate={(patch) => onUpdateLine(selectedLine.id, patch)} onOpenVoices={onOpenVoices} onAcquireSound={onAcquireSound} onUnbindSound={onUnbindSound} onLabGenerate={onLabGenerate} lab={labResult} labGenerating={labGenerating} />
     </div>

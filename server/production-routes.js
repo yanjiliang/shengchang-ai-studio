@@ -32,18 +32,24 @@ const lineAnnotated = async (payload) => {
   return { ...payload, line: line || null };
 };
 
-export function latestEpisodeExport(projectId) {
-  const task = listPersistentTasks(projectId, 100).find((item) => (item.kind === 'export-project' || item.kind === 'one-click') && item.status === 'completed' && item.result?.url);
+export function latestEpisodeExport(projectId, { episodeId = '' } = {}) {
+  const task = listPersistentTasks(projectId, 100).find((item) => {
+    if (item.status !== 'completed' || !item.result?.url) return false;
+    if (episodeId) return item.kind === 'export-project' && item.result?.episodeId === episodeId;
+    return (item.kind === 'export-project' && !item.result?.episodeId) || item.kind === 'one-click';
+  });
   if (!task) return null;
   const { url, name, durationMs, lufs = null, lufsReason = null, targetLufs = null, staleLineCount: exportedStale = null } = task.result;
   return { taskId: task.id, kind: task.kind, completedAt: task.completedAt, url, name, durationMs, lufs, lufsReason: lufs === null ? (lufsReason || 'NOT_MEASURED') : null, targetLufs, staleLineCount: Number.isInteger(exportedStale) ? exportedStale : null };
 }
 
 // staleLineCount = 现在过期的对白句数；lastExport.staleLineCount = 那次导出时的（旧导出为 null）。
-export async function projectTimeline(project, config) {
-  const timeline = await resolveProjectTimeline(project);
-  const lastExport = latestEpisodeExport(project.id);
-  return { ...timeline, staleLineCount: staleLineCount(config, project), lufs: lastExport?.lufs ?? null, lufsReason: lastExport ? lastExport.lufsReason : 'NOT_EXPORTED', lastExport };
+export async function projectTimeline(project, config, { episodeId = '' } = {}) {
+  const timeline = await resolveProjectTimeline(project, episodeId ? { episodeId } : {});
+  const lastExport = latestEpisodeExport(project.id, { episodeId });
+  const episode = episodeId ? (project.state?.episodes || []).find((item) => item.id === episodeId) : null;
+  const stale = episode ? staleLineCount(config, project, { sceneIds: episode.sceneIds }) : staleLineCount(config, project);
+  return { ...timeline, staleLineCount: stale, lufs: lastExport?.lufs ?? null, lufsReason: lastExport ? lastExport.lufsReason : 'NOT_EXPORTED', lastExport };
 }
 
 export function registerProductionRoutes(app) {
@@ -82,24 +88,32 @@ export function registerProductionRoutes(app) {
     } catch (error) { sendError(response, error, next); }
   });
 
-  // 整集时间轴：每句在成片里的起止（ms），和最近一次整集导出（含一键成片）
+  // 整集/分集时间轴：每句在成片里的起止（ms），和最近一次导出（含一键成片）
   // 测得的响度。lufs 是那次导出的成片的，之后改过的台词不会反映进去。
   app.get('/api/projects/:projectId/timeline', async (request, response, next) => {
     try {
       const project = getProject(request.params.projectId);
       if (!project) throw httpError(404, 'PROJECT_NOT_FOUND', '项目不存在');
-      response.json({ projectId: project.id, ...(await projectTimeline(project, await readConfig())) });
+      const episodeId = typeof request.query.episodeId === 'string' && request.query.episodeId ? request.query.episodeId : '';
+      response.json({ projectId: project.id, ...(await projectTimeline(project, await readConfig(), { episodeId })) });
     } catch (error) { sendError(response, error, next); }
   });
 
-  // 导出前检查：staleLineCount / staleLines / missingAudioLineCount（?sceneId= 只看一场）。
+  // 导出前检查：staleLineCount / staleLines / missingAudioLineCount（?sceneId= 看单场，?episodeId= 看分集）。
   app.get('/api/projects/:projectId/export-precheck', async (request, response, next) => {
     try {
       const project = getProject(request.params.projectId);
       if (!project) throw httpError(404, 'PROJECT_NOT_FOUND', '项目不存在');
       const sceneId = typeof request.query.sceneId === 'string' && request.query.sceneId ? request.query.sceneId : null;
+      const episodeId = typeof request.query.episodeId === 'string' && request.query.episodeId ? request.query.episodeId : null;
       if (sceneId && !(project.state.scenes || []).some((scene) => scene.id === sceneId)) throw httpError(404, 'SCENE_NOT_FOUND', '场景不存在');
-      response.json(exportPrecheck(await readConfig(), project, { sceneId }));
+      let sceneIds = null;
+      if (episodeId) {
+        const episode = (project.state.episodes || []).find((item) => item.id === episodeId);
+        if (!episode) throw httpError(404, 'EPISODE_NOT_FOUND', '分集不存在');
+        sceneIds = episode.sceneIds || [];
+      }
+      response.json(exportPrecheck(await readConfig(), project, { sceneId, episodeId, sceneIds }));
     } catch (error) { sendError(response, error, next); }
   });
 

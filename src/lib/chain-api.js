@@ -129,11 +129,18 @@ export function createChainApi({ fetchImpl = (...args) => globalThis.fetch(...ar
     startLineTake: (lineId, { projectId, seed } = {}) => request(`${line(lineId)}/takes`, { method: 'POST', body: json({ projectId, ...(Number.isInteger(seed) ? { seed } : {}) }) }),
     lineTakes: async (lineId, { projectId } = {}) => normalizeLineTakes(await request(`${line(lineId)}/takes?projectId=${enc(projectId)}`)),
     acceptLineTake: async (lineId, takeId, { projectId } = {}) => normalizeLineTakes(await request(`${line(lineId)}/takes/${enc(takeId)}/accept`, { method: 'POST', body: json({ projectId }) })),
-    // 整集：时间轴（不渲染）和导出（渲染 mp3 + 测响度）。「重新混音」就是再导出一次。
-    timeline: (projectId) => request(`/api/projects/${enc(projectId)}/timeline`),
+    // 整集/分集：时间轴（不渲染）和导出（渲染 mp3 + 测响度）。「重新混音」就是再导出一次。
+    timeline: (projectId, { episodeId } = {}) => request(`/api/projects/${enc(projectId)}/timeline${episodeId ? `?episodeId=${enc(episodeId)}` : ''}`),
     // → ExportPrecheck { staleLineCount, staleLines[{ sceneId, lineId, staleReason }], missingAudioLineCount, ok }；只读。
-    exportPrecheck: (projectId, { sceneId } = {}) => request(`/api/projects/${enc(projectId)}/export-precheck${sceneId ? `?sceneId=${enc(sceneId)}` : ''}`),
-    exportEpisode: async (projectId) => { const task = await request(`/api/projects/${enc(projectId)}/export-episode`, { method: 'POST' }); return { ...task, jobId: task.jobId || task.id }; },
+    exportPrecheck: (projectId, { sceneId, episodeId } = {}) => {
+      const qs = sceneId ? `?sceneId=${enc(sceneId)}` : episodeId ? `?episodeId=${enc(episodeId)}` : '';
+      return request(`/api/projects/${enc(projectId)}/export-precheck${qs}`);
+    },
+    exportEpisode: async (projectId, { episodeId, sceneIds } = {}) => {
+      const body = episodeId || sceneIds?.length ? { body: json({ ...(episodeId ? { episodeId } : {}), ...(sceneIds?.length ? { sceneIds } : {}) }) } : {};
+      const task = await request(`/api/projects/${enc(projectId)}/export-episode`, { method: 'POST', ...body });
+      return { ...task, jobId: task.jobId || task.id };
+    },
   };
 
   // 轮询 GET /api/jobs/{id}（openapi 没有事件流）。返回 stop()。

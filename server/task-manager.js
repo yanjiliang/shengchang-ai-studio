@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { access, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { mergeAnalyzedCharacters } from './character-meta.js';
-import { mergeAppendedAnalysis } from './append-analysis.js';
+import { mergeAppendedAnalysis, preserveVoicesOnReplace, replaceChapterScenes } from './append-analysis.js';
 import path from 'node:path';
 import { readConfig } from './config-store.js';
-import { audioContentHash, cacheAudio, createPersistentTask, deleteAudioCache, findCachedAudio, getPersistentTask, getProject, isVoiceFileReferenced, listAudioCache, listProjects, markBookChapterFailed, markBookChapterImported, nextQueuedTask, requestTaskCancellation, soundContentHash, touchCachedAudio, updatePersistentTask, updateProject } from './database.js';
+import { audioContentHash, cacheAudio, createPersistentTask, deleteAudioCache, findCachedAudio, getPersistentTask, getProject, isVoiceFileReferenced, listAudioCache, listProjects, markBookChapterFailed, markBookChapterImported, nextQueuedTask, recordProjectExport, requestTaskCancellation, soundContentHash, touchCachedAudio, updatePersistentTask, updateProject } from './database.js';
 import { exportProjectTimeline, probeDuration, runtimePaths, saveMedia } from './media-store.js';
 import { synthesize, synthesizeSound } from './model-adapters.js';
 import { analyzeNovel } from './story-analyzer.js';
@@ -57,7 +57,7 @@ async function evictAudioCacheIfNeeded(limitGb) {
   const limitBytes = (Number(limitGb) || 0) * 1024 ** 3;
   if (!limitBytes) return;
   const referenced = new Set();
-  for (const summary of listProjects()) {
+  for (const summary of listProjects({ includeArchived: true })) {
     const project = getProject(summary.id);
     for (const scene of project?.state?.scenes || []) {
       for (const line of scene.lines || []) {
@@ -439,29 +439,58 @@ async function runTask(task) {
     return;
   }
   if (task.kind === 'export-project') {
-    updatePersistentTask(task.id, { status: 'running', progress: 5, message: '正在准备整集时间轴', startedAt: Date.now(), error: '' });
+    const episodeId = String(task.payload?.episodeId || '');
+    const sceneIds = Array.isArray(task.payload?.sceneIds) && task.payload.sceneIds.length ? task.payload.sceneIds : null;
+    updatePersistentTask(task.id, { status: 'running', progress: 5, message: episodeId ? '正在准备分集时间轴' : '正在准备整集时间轴', startedAt: Date.now(), error: '' });
     try {
       const project = getProject(task.projectId);
       if (!project) throw new Error('导出目标项目不存在');
       const result = await exportProjectTimeline({
-        project, targetLufs: config.targetLufs,
+        project, targetLufs: config.targetLufs, episodeId, sceneIds,
         shouldCancel: () => Boolean(getPersistentTask(task.id)?.cancelRequested),
         onProgress: ({ progress, message }) => updatePersistentTask(task.id, { progress, message }),
       });
-      result.staleLineCount = staleLineCount(config, project);
+      const exportedSceneIds = (result.scenes || []).map((item) => item.sceneId);
+      result.staleLineCount = staleLineCount(config, project, (episodeId || sceneIds) ? { sceneIds: exportedSceneIds } : {});
       // The attribution sheet rides along with the episode: the creator sees
       // exactly which sound assets went into it and what each source permits.
       try {
-        const lines = (project.state.scenes || []).flatMap((scene) => scene.lines || []);
+        const exportedSet = new Set(exportedSceneIds);
+        const targetScenes = (episodeId || sceneIds)
+          ? (project.state.scenes || []).filter((scene) => exportedSet.has(scene.id))
+          : (project.state.scenes || []);
+        const lines = targetScenes.flatMap((scene) => scene.lines || []);
         const attribution = buildAttribution({ lines, assets: project.state.assets || [], builtinIndex: await ensureBuiltinAssets() });
         const name = String(result.name || '').replace(/\.[^.]+$/, '');
         await writeFile(path.join(runtimePaths.EXPORT_DIR, `${name}-来源清单.txt`), `${attribution}\n`, 'utf8');
         result.attributionUrl = `/media/exports/${encodeURIComponent(`${name}-来源清单.txt`)}`;
       } catch { /* attribution is best-effort; the export itself is done */ }
-      updatePersistentTask(task.id, { status: 'completed', progress: 100, message: `整集导出完成，共 ${result.sceneCount} 个场景`, result, completedAt: Date.now() });
+      try {
+        recordProjectExport({
+          projectId: project.id,
+          scope: result.scope || (episodeId ? 'episode' : 'full'),
+          episodeId: result.episodeId || episodeId,
+          title: result.episodeTitle || `${project.name} · 整集`,
+          filename: result.name,
+          url: result.url,
+          attributionUrl: result.attributionUrl || '',
+          durationMs: result.durationMs,
+          sceneCount: result.sceneCount,
+          trackCount: result.trackCount,
+          sizeBytes: result.sizeBytes || 0,
+          lufs: result.lufs,
+          targetLufs: result.targetLufs,
+          staleLineCount: result.staleLineCount,
+          taskId: task.id,
+        });
+      } catch { /* recording export history is best-effort */ }
+      const doneMessage = result.episodeTitle
+        ? `分集「${result.episodeTitle}」导出完成，共 ${result.sceneCount} 个场景`
+        : `整集导出完成，共 ${result.sceneCount} 个场景`;
+      updatePersistentTask(task.id, { status: 'completed', progress: 100, message: doneMessage, result, completedAt: Date.now() });
     } catch (error) {
-      if (error.code === 'TASK_CANCELLED') updatePersistentTask(task.id, { status: 'cancelled', message: '整集导出已取消', error: '', completedAt: Date.now() });
-      else updatePersistentTask(task.id, { status: 'failed', message: '整集导出失败', error: error.message, completedAt: Date.now() });
+      if (error.code === 'TASK_CANCELLED') updatePersistentTask(task.id, { status: 'cancelled', message: episodeId ? '分集导出已取消' : '整集导出已取消', error: '', completedAt: Date.now() });
+      else updatePersistentTask(task.id, { status: 'failed', message: episodeId ? '分集导出失败' : '整集导出失败', error: error.message, completedAt: Date.now() });
     }
     return;
   }
@@ -487,7 +516,23 @@ async function runTask(task) {
       const before = getProject(task.projectId);
       if (!before) throw new Error('分析目标项目不存在');
       const append = Boolean(task.payload.appendScenes);
-      const analyzed = await analyzeNovel(config, { ...task.payload, seedCharacters: append ? before.state?.characters || [] : [], seedPreviousScene: append ? before.state?.scenes?.at(-1) || null : null }, {
+      const replaceChapter = Boolean(task.payload.replaceChapter);
+      const replaceSceneIds = Array.isArray(task.payload.replaceSceneIds) ? task.payload.replaceSceneIds.filter(Boolean) : [];
+      const isScopedReplace = replaceChapter || replaceSceneIds.length > 0;
+      const keepCharacters = append || isScopedReplace;
+      const seedPreviousScene = (() => {
+        const existingScenes = before.state?.scenes || [];
+        if (replaceSceneIds.length) {
+          const idx = existingScenes.findIndex((scene) => replaceSceneIds.includes(scene.id));
+          return idx > 0 ? existingScenes[idx - 1] : null;
+        }
+        if (replaceChapter && task.payload.bookId && Number.isInteger(task.payload.chapterIndex)) {
+          const idx = existingScenes.findIndex((scene) => scene.sourceBookId === task.payload.bookId && scene.sourceChapterIndex === task.payload.chapterIndex);
+          return idx > 0 ? existingScenes[idx - 1] : null;
+        }
+        return append ? existingScenes.at(-1) || null : null;
+      })();
+      const analyzed = await analyzeNovel(config, { ...task.payload, seedCharacters: keepCharacters ? before.state?.characters || [] : [], seedPreviousScene }, {
         shouldCancel: () => Boolean(getPersistentTask(task.id)?.cancelRequested),
         onProgress: ({ current, total, progress, message }) => updatePersistentTask(task.id, { progress, message: message || `正在拆解原文 ${current} / ${total} 段` }),
         // Chunk checkpoints land in the task payload; retryTask copies the
@@ -501,24 +546,64 @@ async function runTask(task) {
       if (!project) throw new Error('分析目标项目不存在');
       let state;
       let sourceText;
+      let nextName = analyzed.name;
+      let writtenSceneIds = [];
+      let replacedSceneCount = 0;
       const chapterTitle = String(task.payload.chapterTitle || '').trim();
+      const bookId = String(task.payload.bookId || '');
+      const chapterIndex = Number.isInteger(task.payload.chapterIndex) ? task.payload.chapterIndex : null;
       const renumber = (scenes) => scenes.map((scene, index) => ({ ...scene, number: String(index + 1).padStart(2, '0') }));
-      if (append) {
+      const tagChapter = (scenes) => (bookId && chapterIndex !== null
+        ? scenes.map((scene) => ({ ...scene, sourceBookId: bookId, sourceChapterIndex: chapterIndex, sourceChapterTitle: chapterTitle }))
+        : scenes);
+
+      if (isScopedReplace) {
+        const replaced = replaceChapterScenes(project.state, analyzed, {
+          bookId,
+          chapterIndex,
+          chapterTitle,
+          previousSceneIds: Array.isArray(task.payload.previousSceneIds) ? task.payload.previousSceneIds : [],
+          replaceSceneIds,
+          labelScenes: labelChapterScenes,
+        });
+        state = replaced.state;
+        writtenSceneIds = replaced.newScenes.map((scene) => scene.id);
+        replacedSceneCount = replaced.replacedSceneIds.length;
+        sourceText = project.sourceText || task.payload.text;
+        nextName = project.name;
+      } else if (append) {
         const merged = mergeAppendedAnalysis(project.state, analyzed);
-        const scenes = renumber([...(project.state.scenes || []), ...labelChapterScenes(merged.scenes, chapterTitle)]);
+        const addedScenes = tagChapter(labelChapterScenes(merged.scenes, chapterTitle));
+        writtenSceneIds = addedScenes.map((scene) => scene.id);
+        const scenes = renumber([...(project.state.scenes || []), ...addedScenes]);
         state = { ...project.state, characters: merged.characters, scenes, breakdown: analyzed.breakdown };
         // 逐章导入时 sourceText 跟着累积，保证“查看小说原文”是完整的已导入内容。
         sourceText = project.sourceText ? `${project.sourceText}\n\n${task.payload.text}` : task.payload.text;
       } else {
-        state = { ...project.state, characters: mergeAnalyzedCharacters(project.state.characters, analyzed.characters), scenes: renumber(labelChapterScenes(analyzed.scenes, chapterTitle)), assets: project.state.assets || [], breakdown: analyzed.breakdown };
+        const preserved = preserveVoicesOnReplace(project.state, analyzed);
+        const freshScenes = renumber(tagChapter(labelChapterScenes(preserved.scenes, chapterTitle)));
+        writtenSceneIds = freshScenes.map((scene) => scene.id);
+        state = { ...project.state, characters: preserved.characters, scenes: freshScenes, assets: project.state.assets || [], breakdown: analyzed.breakdown };
         sourceText = task.payload.text;
       }
-      updateProject(task.projectId, { name: analyzed.name, genre: analyzed.genre || project.genre, sourceFilename: task.payload.filename, sourceText, trustedAudio: true, state });
-      // 这本书的章节进度：只有项目写入成功后才标记已导入，失败可在导入记录里看到原因。
-      const bookId = String(task.payload.bookId || '');
-      const chapterIndex = Number.isInteger(task.payload.chapterIndex) ? task.payload.chapterIndex : null;
-      if (bookId && chapterIndex !== null) markBookChapterImported(bookId, chapterIndex, { taskId: task.id, sceneCount: analyzed.scenes.length });
-      updatePersistentTask(task.id, { status: 'completed', progress: 100, message: `拆解完成，共 ${analyzed.scenes.length} 个场景`, result: { sceneCount: analyzed.scenes.length, characterCount: analyzed.characters.length, breakdown: analyzed.breakdown, ...(bookId ? { bookId, chapterIndex, chapterTitle: task.payload.chapterTitle || '' } : {}) }, completedAt: Date.now() });
+      updateProject(task.projectId, { name: nextName, genre: analyzed.genre || project.genre, sourceFilename: task.payload.filename || project.sourceFilename, sourceText, trustedAudio: true, state });
+      // 这本书的章节进度：只有项目写入成功后才标记已导入并记录场景 ID，失败可在导入记录里看到原因。
+      if (bookId && chapterIndex !== null) markBookChapterImported(bookId, chapterIndex, { taskId: task.id, sceneCount: writtenSceneIds.length, sceneIds: writtenSceneIds });
+      const doneMsg = isScopedReplace
+        ? `重拆完成：新生成 ${writtenSceneIds.length} 个场景${replacedSceneCount ? `（已替换 ${replacedSceneCount} 个旧场景，已锁定音色已保留）` : ''}`
+        : `拆解完成，共 ${writtenSceneIds.length} 个场景`;
+      updatePersistentTask(task.id, {
+        status: 'completed', progress: 100, message: doneMsg,
+        result: {
+          sceneCount: writtenSceneIds.length,
+          replacedSceneCount,
+          characterCount: analyzed.characters.length,
+          breakdown: analyzed.breakdown,
+          ...(isScopedReplace ? { replaced: true } : {}),
+          ...(bookId ? { bookId, chapterIndex, chapterTitle: task.payload.chapterTitle || '' } : {}),
+        },
+        completedAt: Date.now(),
+      });
     } catch (error) {
       const bookId = String(task.payload.bookId || '');
       const chapterIndex = Number.isInteger(task.payload.chapterIndex) ? task.payload.chapterIndex : null;
@@ -566,7 +651,22 @@ export function enqueueGeneration(input) {
 }
 
 export function enqueueNovelAnalysis(input) {
-  const task = createPersistentTask({ kind: 'analyze-novel', projectId: input.projectId, payload: { text: input.text, filename: input.filename, name: input.name, appendScenes: Boolean(input.appendScenes), chapterTitle: String(input.chapterTitle || ''), bookId: String(input.bookId || ''), chapterIndex: Number.isInteger(input.chapterIndex) ? input.chapterIndex : null } });
+  const task = createPersistentTask({
+    kind: 'analyze-novel',
+    projectId: input.projectId,
+    payload: {
+      text: input.text,
+      filename: input.filename,
+      name: input.name,
+      appendScenes: Boolean(input.appendScenes),
+      replaceChapter: Boolean(input.replaceChapter),
+      previousSceneIds: Array.isArray(input.previousSceneIds) ? input.previousSceneIds : [],
+      replaceSceneIds: Array.isArray(input.replaceSceneIds) ? input.replaceSceneIds : [],
+      chapterTitle: String(input.chapterTitle || ''),
+      bookId: String(input.bookId || ''),
+      chapterIndex: Number.isInteger(input.chapterIndex) ? input.chapterIndex : null,
+    },
+  });
   queueMicrotask(pumpQueue);
   return task;
 }
@@ -578,7 +678,11 @@ export function enqueueSoundGeneration(input) {
 }
 
 export function enqueueProjectExport(input) {
-  const task = createPersistentTask({ kind: 'export-project', projectId: input.projectId, payload: {} });
+  const payload = {
+    ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
+    ...(Array.isArray(input.sceneIds) && input.sceneIds.length ? { sceneIds: input.sceneIds } : {}),
+  };
+  const task = createPersistentTask({ kind: 'export-project', projectId: input.projectId, payload });
   queueMicrotask(pumpQueue);
   return task;
 }

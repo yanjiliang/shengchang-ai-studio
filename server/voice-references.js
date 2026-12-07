@@ -468,10 +468,14 @@ export function staleLineCount(config, project, { sceneIds = null } = {}) {
 }
 
 // 导出前检查（只读，不渲染）：会进入导出的旧音频（stale）和还没有音频的对白，
-// 让前端在点导出前提示。sceneId 给定时只看这一场（对应导出单场），否则整集。
-export function exportPrecheck(config, project, { sceneId = null } = {}) {
+// 让前端在点导出前提示。sceneId 给定时只看这一场；episodeId/sceneIds 给定时看该分集；否则整集。
+export function exportPrecheck(config, project, { sceneId = null, episodeId = null, sceneIds = null } = {}) {
   const state = project?.state || {};
   const voiceMap = effectiveVoiceMap(config, state);
+  const scopeIds = Array.isArray(sceneIds)
+    ? new Set(sceneIds)
+    : (sceneId ? new Set([sceneId]) : null);
+  const inScope = (scene) => (!scopeIds || scopeIds.has(scene.id));
   const staleLines = [];
   let dialogueLineCount = 0;
   let missingAudioLineCount = 0;
@@ -487,7 +491,7 @@ export function exportPrecheck(config, project, { sceneId = null } = {}) {
     pendingCharCount += Array.from(text).length;
   };
   for (const scene of state.scenes || []) {
-    if (sceneId && scene.id !== sceneId) continue;
+    if (!inScope(scene)) continue;
     for (const line of scene.lines || []) {
       if (line.type !== 'dialogue') continue;
       dialogueLineCount += 1;
@@ -499,13 +503,26 @@ export function exportPrecheck(config, project, { sceneId = null } = {}) {
   // B4：有 audioUrl 但文件丢了的句子，导出会被拒绝（AUDIO_FILE_MISSING），预检要提前报出来，
   // 也算进 pending（要重新生成）。stale 的那几句已经算过 pending，不重复计。
   const staleIds = new Set(staleLines.map((item) => item.lineId));
-  const missingFileLines = missingDialogueFiles((state.scenes || []).filter((scene) => !sceneId || scene.id === sceneId)).map(({ sceneId: lineSceneId, lineId }) => ({ sceneId: lineSceneId, lineId }));
+  const missingFileLines = missingDialogueFiles((state.scenes || []).filter(inScope)).map(({ sceneId: lineSceneId, lineId }) => ({ sceneId: lineSceneId, lineId }));
   for (const item of missingFileLines) {
     if (staleIds.has(item.lineId)) continue;
     const line = (state.scenes || []).find((scene) => scene.id === item.sceneId)?.lines?.find((entry) => entry.id === item.lineId);
     if (line) addPending(line);
   }
-  return { projectId: project?.id ?? null, sceneId, dialogueLineCount, staleLineCount: staleLines.length, staleLines, missingAudioLineCount, missingFileLineCount: missingFileLines.length, missingFileLines, pendingLineCount, pendingCharCount, ok: staleLines.length === 0 && missingAudioLineCount === 0 && missingFileLines.length === 0 };
+  return {
+    projectId: project?.id ?? null,
+    sceneId,
+    ...(episodeId ? { episodeId } : {}),
+    dialogueLineCount,
+    staleLineCount: staleLines.length,
+    staleLines,
+    missingAudioLineCount,
+    missingFileLineCount: missingFileLines.length,
+    missingFileLines,
+    pendingLineCount,
+    pendingCharCount,
+    ok: staleLines.length === 0 && missingAudioLineCount === 0 && missingFileLines.length === 0,
+  };
 }
 
 // 影响范围（只读）：该角色已有音频的对白里，按当前参考 + 当前引擎配置重新算出的

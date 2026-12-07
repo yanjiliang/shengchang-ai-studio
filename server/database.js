@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { runtimePaths } from './media-store.js';
 import { normalizeAge, normalizeGender, sanitizeCharacters } from './character-meta.js';
+import { normalizeEpisodes } from '../shared/episodes.mjs';
 
 const DATABASE_PATH = path.join(path.dirname(runtimePaths.MEDIA_DIR), 'shengchang.sqlite');
 mkdirSync(path.dirname(DATABASE_PATH), { recursive: true });
@@ -102,10 +103,37 @@ database.exec(`
     created_at INTEGER NOT NULL,
     PRIMARY KEY(audio_hash, method)
   );
+  CREATE TABLE IF NOT EXISTS project_exports (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    episode_id TEXT NOT NULL DEFAULT '',
+    scene_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL,
+    url TEXT NOT NULL,
+    attribution_url TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    scene_count INTEGER NOT NULL DEFAULT 0,
+    track_count INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    lufs REAL,
+    target_lufs REAL,
+    stale_line_count INTEGER,
+    task_id TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_project_exports_project ON project_exports(project_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_project_exports_file ON project_exports(project_id, filename);
 `);
 // 0005：created_at 只表示“这条缓存何时生成”；命中时只更新 last_used_at（LRU 用）。
 if (!database.prepare('PRAGMA table_info(audio_cache)').all().some((column) => column.name === 'last_used_at')) {
   database.exec('ALTER TABLE audio_cache ADD COLUMN last_used_at INTEGER');
+}
+// v0.3.0：记录每章拆出的场景 ID，供单章原地重拆精准定位旧场景。
+if (!database.prepare('PRAGMA table_info(book_chapters)').all().some((column) => column.name === 'imported_scene_ids_json')) {
+  database.exec("ALTER TABLE book_chapters ADD COLUMN imported_scene_ids_json TEXT NOT NULL DEFAULT '[]'");
 }
 
 function parseJson(value, fallback) {
@@ -129,13 +157,43 @@ function projectRow(row) {
   state.voiceReferences ||= {};
   state.voiceReferenceHistory ||= {};
   state.lineTakes ||= {};
-  return { id: row.id, name: row.name, genre: row.genre, sourceFilename: row.source_filename, sourceText: row.source_text, state, createdAt: row.created_at, updatedAt: row.updated_at };
+  state.episodes = normalizeEpisodes(state.episodes || [], state.scenes || []);
+  return { id: row.id, name: row.name, genre: row.genre, sourceFilename: row.source_filename, sourceText: row.source_text, archived: Boolean(row.archived), state, createdAt: row.created_at, updatedAt: row.updated_at };
 }
 
-export function listProjects() {
-  return database.prepare('SELECT id,name,genre,state_json,source_filename,created_at,updated_at FROM projects WHERE archived=0 ORDER BY updated_at DESC').all().map((row) => {
+export function listProjects({ includeArchived = false } = {}) {
+  const sql = includeArchived
+    ? 'SELECT id,name,genre,state_json,source_filename,archived,created_at,updated_at FROM projects ORDER BY archived ASC, updated_at DESC'
+    : 'SELECT id,name,genre,state_json,source_filename,archived,created_at,updated_at FROM projects WHERE archived=0 ORDER BY updated_at DESC';
+  const exportCounts = new Map();
+  for (const row of database.prepare('SELECT project_id, COUNT(*) AS count, MAX(created_at) AS last_at FROM project_exports GROUP BY project_id').all()) {
+    exportCounts.set(row.project_id, { count: Number(row.count) || 0, lastAt: row.last_at ?? null });
+  }
+  return database.prepare(sql).all().map((row) => {
     const project = projectRow(row);
-    return { ...project, state: undefined, sceneCount: project.state.scenes?.length || 0 };
+    const scenes = project.state.scenes || [];
+    let dialogueCount = 0;
+    let voicedDialogueCount = 0;
+    for (const scene of scenes) {
+      for (const line of scene.lines || []) {
+        if (line.type !== 'dialogue') continue;
+        dialogueCount += 1;
+        if (line.audioUrl) voicedDialogueCount += 1;
+      }
+    }
+    const exp = exportCounts.get(project.id) || { count: 0, lastAt: null };
+    return {
+      ...project,
+      state: undefined,
+      sceneCount: scenes.length,
+      episodeCount: project.state.episodes?.length || 0,
+      characterCount: project.state.characters?.length || 0,
+      lockedVoiceCount: Object.keys(project.state.voiceReferences || {}).length,
+      dialogueCount,
+      voicedDialogueCount,
+      exportCount: exp.count,
+      lastExportAt: exp.lastAt,
+    };
   });
 }
 
@@ -206,6 +264,8 @@ export function updateProject(id, patch) {
   }
   // 角色性别/年龄：校验枚举；浏览器保存时来源由服务端推断（见 character-meta.js）。
   if (patch.state && Array.isArray(state.characters)) state = { ...state, characters: sanitizeCharacters(state.characters, currentState.characters, { trusted: Boolean(patch.trustedAudio) }) };
+  // 分集列表自动过滤掉已删除的场景 ID，保证数据一致。
+  if (patch.state && Array.isArray(state.episodes)) state = { ...state, episodes: normalizeEpisodes(state.episodes, state.scenes || []) };
   database.prepare('UPDATE projects SET name=?,genre=?,source_filename=?,source_text=?,state_json=?,updated_at=? WHERE id=?').run(
     patch.name ?? current.name,
     patch.genre ?? current.genre,
@@ -219,7 +279,28 @@ export function updateProject(id, patch) {
 
 export function archiveProject(id) {
   const result = database.prepare('UPDATE projects SET archived=1,updated_at=? WHERE id=?').run(Date.now(), id);
-  if (!result.changes) throw new Error('项目不存在');
+  if (!result.changes) throw Object.assign(new Error('项目不存在'), { status: 404, code: 'PROJECT_NOT_FOUND' });
+}
+
+export function restoreProject(id) {
+  const result = database.prepare('UPDATE projects SET archived=0,updated_at=? WHERE id=?').run(Date.now(), id);
+  if (!result.changes) throw Object.assign(new Error('项目不存在'), { status: 404, code: 'PROJECT_NOT_FOUND' });
+  return getProject(id);
+}
+
+export function hasActiveTasks(projectId = '') {
+  if (projectId) {
+    return Boolean(database.prepare("SELECT 1 FROM tasks WHERE project_id=? AND status IN ('queued','running') LIMIT 1").get(projectId));
+  }
+  return Boolean(database.prepare("SELECT 1 FROM tasks WHERE status IN ('queued','running') LIMIT 1").get());
+}
+
+export function deleteProjectPermanently(id) {
+  const existing = getProject(id);
+  if (!existing) throw Object.assign(new Error('项目不存在'), { status: 404, code: 'PROJECT_NOT_FOUND' });
+  if (hasActiveTasks(id)) throw Object.assign(new Error('该项目仍有运行或排队中的任务，请取消或等待完成后再彻底删除'), { status: 409, code: 'PROJECT_HAS_ACTIVE_TASKS' });
+  database.prepare('DELETE FROM projects WHERE id=?').run(id);
+  return existing;
 }
 
 export function createPersistentTask({ kind, projectId, sceneId = '', payload }) {
@@ -324,6 +405,7 @@ function bookChapterSummary(row) {
     charCount: row.char_count,
     importedAt: row.imported_at ?? null,
     importedSceneCount: row.imported_scene_count || 0,
+    importedSceneIds: parseJson(row.imported_scene_ids_json || '[]', []),
     taskId: row.task_id || '',
     lastError: row.last_error || '',
   };
@@ -332,7 +414,7 @@ function bookChapterSummary(row) {
 export function getBookImport(id) {
   const book = bookRow(database.prepare('SELECT * FROM book_imports WHERE id=?').get(id));
   if (!book) return null;
-  const chapters = database.prepare('SELECT chapter_index,title,char_count,imported_at,imported_scene_count,task_id,last_error FROM book_chapters WHERE book_id=? ORDER BY chapter_index').all(id).map(bookChapterSummary);
+  const chapters = database.prepare('SELECT chapter_index,title,char_count,imported_at,imported_scene_count,imported_scene_ids_json,task_id,last_error FROM book_chapters WHERE book_id=? ORDER BY chapter_index').all(id).map(bookChapterSummary);
   const importedCount = chapters.filter((chapter) => chapter.importedAt).length;
   return { ...book, chapterCount: chapters.length, importedCount, remainingCount: chapters.length - importedCount, chapters };
 }
@@ -377,14 +459,28 @@ export function createBookImport({ projectId, sourceHash, filename = '', format 
 }
 
 export function getBookChapter(bookId, index) {
-  const row = database.prepare('SELECT chapter_index,title,text,char_count,imported_at,imported_scene_count,task_id,last_error FROM book_chapters WHERE book_id=? AND chapter_index=?').get(bookId, index);
+  const row = database.prepare('SELECT chapter_index,title,text,char_count,imported_at,imported_scene_count,imported_scene_ids_json,task_id,last_error FROM book_chapters WHERE book_id=? AND chapter_index=?').get(bookId, index);
   if (!row) return null;
   return { ...bookChapterSummary(row), text: row.text };
 }
 
-export function markBookChapterImported(bookId, index, { taskId = '', sceneCount = 0 } = {}) {
-  database.prepare('UPDATE book_chapters SET imported_at=?, imported_scene_count=?, task_id=?, last_error=? WHERE book_id=? AND chapter_index=?')
-    .run(Date.now(), Number(sceneCount) || 0, String(taskId || ''), '', bookId, index);
+export function updateBookChapterText(bookId, index, text) {
+  const clean = String(text ?? '');
+  database.prepare('UPDATE book_chapters SET text=?, char_count=? WHERE book_id=? AND chapter_index=?')
+    .run(clean, clean.length, bookId, index);
+  database.prepare('UPDATE book_imports SET updated_at=? WHERE id=?').run(Date.now(), bookId);
+  return getBookChapter(bookId, index);
+}
+
+export function markBookChapterImported(bookId, index, { taskId = '', sceneCount = 0, sceneIds = null } = {}) {
+  const ids = Array.isArray(sceneIds) ? sceneIds.map((id) => String(id || '')).filter(Boolean) : null;
+  if (ids !== null) {
+    database.prepare('UPDATE book_chapters SET imported_at=?, imported_scene_count=?, imported_scene_ids_json=?, task_id=?, last_error=? WHERE book_id=? AND chapter_index=?')
+      .run(Date.now(), Number(sceneCount) || ids.length, JSON.stringify(ids), String(taskId || ''), '', bookId, index);
+  } else {
+    database.prepare('UPDATE book_chapters SET imported_at=?, imported_scene_count=?, task_id=?, last_error=? WHERE book_id=? AND chapter_index=?')
+      .run(Date.now(), Number(sceneCount) || 0, String(taskId || ''), '', bookId, index);
+  }
   database.prepare('UPDATE book_imports SET updated_at=? WHERE id=?').run(Date.now(), bookId);
 }
 
@@ -541,6 +637,96 @@ export function saveAudioFeature(audioHash, method, feature) {
   if (!audioHash || !method || !feature) return;
   database.prepare('INSERT OR REPLACE INTO audio_features(audio_hash,method,feature_json,created_at) VALUES(?,?,?,?)')
     .run(String(audioHash), String(method), JSON.stringify(feature), Date.now());
+}
+
+export function pruneAudioFeatures(keepKeys) {
+  if (!(keepKeys instanceof Set)) return 0;
+  const rows = database.prepare('SELECT audio_hash, method FROM audio_features').all();
+  let removed = 0;
+  const del = database.prepare('DELETE FROM audio_features WHERE audio_hash=? AND method=?');
+  for (const row of rows) {
+    if (!keepKeys.has(row.audio_hash)) {
+      del.run(row.audio_hash, row.method);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+// --- 成片导出历史（project_exports）-------------------------------------------
+function projectExportRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    scope: row.scope,
+    episodeId: row.episode_id || '',
+    sceneId: row.scene_id || '',
+    title: row.title || '',
+    filename: row.filename,
+    url: row.url,
+    attributionUrl: row.attribution_url || '',
+    durationMs: Number(row.duration_ms) || 0,
+    sceneCount: Number(row.scene_count) || 0,
+    trackCount: Number(row.track_count) || 0,
+    sizeBytes: Number(row.size_bytes) || 0,
+    lufs: Number.isFinite(row.lufs) ? row.lufs : null,
+    targetLufs: Number.isFinite(row.target_lufs) ? row.target_lufs : null,
+    staleLineCount: Number.isInteger(row.stale_line_count) ? row.stale_line_count : null,
+    taskId: row.task_id || '',
+    createdAt: row.created_at,
+  };
+}
+
+// 同一项目覆盖同一个输出文件名时复用/替换旧记录，避免导出历史出现指向已被覆盖文件的重复行。
+export function recordProjectExport({
+  projectId, scope = 'full', episodeId = '', sceneId = '', title = '',
+  filename, url, attributionUrl = '', durationMs = 0, sceneCount = 0,
+  trackCount = 0, sizeBytes = 0, lufs = null, targetLufs = null,
+  staleLineCount = null, taskId = '', createdAt = Date.now(),
+}) {
+  if (!projectId || !filename || !url) return null;
+  const existing = database.prepare('SELECT id FROM project_exports WHERE project_id=? AND filename=?').get(projectId, filename);
+  const id = existing?.id || randomUUID();
+  database.prepare(`
+    INSERT OR REPLACE INTO project_exports(
+      id,project_id,scope,episode_id,scene_id,title,filename,url,attribution_url,
+      duration_ms,scene_count,track_count,size_bytes,lufs,target_lufs,stale_line_count,task_id,created_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `).run(
+    id, projectId, String(scope || 'full'), String(episodeId || ''), String(sceneId || ''),
+    String(title || ''), String(filename), String(url), String(attributionUrl || ''),
+    Math.max(0, Math.round(Number(durationMs) || 0)),
+    Math.max(0, Math.round(Number(sceneCount) || 0)),
+    Math.max(0, Math.round(Number(trackCount) || 0)),
+    Math.max(0, Math.round(Number(sizeBytes) || 0)),
+    Number.isFinite(lufs) ? lufs : null,
+    Number.isFinite(targetLufs) ? targetLufs : null,
+    Number.isInteger(staleLineCount) ? staleLineCount : null,
+    String(taskId || ''),
+    Number(createdAt) || Date.now(),
+  );
+  return getProjectExport(id);
+}
+
+export function getProjectExport(id) {
+  return projectExportRow(database.prepare('SELECT * FROM project_exports WHERE id=?').get(String(id || '')));
+}
+
+export function listProjectExports(projectId = '') {
+  const rows = projectId
+    ? database.prepare('SELECT * FROM project_exports WHERE project_id=? ORDER BY created_at DESC').all(projectId)
+    : database.prepare('SELECT * FROM project_exports ORDER BY created_at DESC').all();
+  return rows.map(projectExportRow);
+}
+
+export function deleteProjectExportRecord(id) {
+  return Boolean(database.prepare('DELETE FROM project_exports WHERE id=?').run(String(id || '')).changes);
+}
+
+export function deleteAllProjectExportRecords(projectId = '') {
+  if (projectId) return database.prepare('DELETE FROM project_exports WHERE project_id=?').run(projectId).changes;
+  return database.prepare('DELETE FROM project_exports').run().changes;
 }
 
 // Every field that can change the synthesized audio must participate here;

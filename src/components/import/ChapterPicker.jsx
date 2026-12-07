@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { X } from 'lucide-react';
+import { RefreshCw, X } from 'lucide-react';
 
 const formatCount = (value) => Number(value || 0).toLocaleString();
 
 // 章节数据来自服务端的书籍导入记录（GET /api/book-imports/:id）：
-// 已导入的章节不可再选；继续导入时只能追加，避免把前面的章节替换掉。
-export function ChapterPicker({ chapters, fileName, hasScenes, onConfirm, onCancel }) {
+// 默认只勾选未导入的章节；已导入的章节可点行内「重拆本章」在保留已锁定音色的前提下原地替换本章场景。
+export function ChapterPicker({ chapters, fileName, hasScenes, onConfirm, onReanalyzeChapter = null, onCancel }) {
   const selectable = chapters.filter((chapter) => !chapter.importedAt).map((chapter) => chapter.index);
   const failed = chapters.filter((chapter) => !chapter.importedAt && chapter.lastError).map((chapter) => chapter.index);
   const importedCount = chapters.filter((chapter) => chapter.importedAt).length;
@@ -54,17 +54,29 @@ export function ChapterPicker({ chapters, fileName, hasScenes, onConfirm, onCanc
           {chapters.map((chapter) => {
             const imported = Boolean(chapter.importedAt);
             return (
-              <label
+              <div
                 key={chapter.index}
                 className={`chapter-item${selected.has(chapter.index) ? ' is-selected' : ''}${imported ? ' is-imported' : ''}`}
                 title={chapter.lastError || chapter.title}
               >
-                <input type="checkbox" disabled={imported} checked={selected.has(chapter.index)} onChange={() => toggle(chapter.index)} />
-                <span className="chapter-item-title">{chapter.title || `第 ${chapter.index + 1} 章`}</span>
+                <label className="chapter-item-main">
+                  <input type="checkbox" disabled={imported} checked={selected.has(chapter.index)} onChange={() => toggle(chapter.index)} />
+                  <span className="chapter-item-title">{chapter.title || `第 ${chapter.index + 1} 章`}</span>
+                </label>
                 <span className="chapter-item-count">
-                  {imported ? '已导入' : chapter.lastError ? '上次失败' : `${formatCount(chapter.charCount)} 字`}
+                  {imported ? `已导入${chapter.importedSceneCount ? ` · ${chapter.importedSceneCount} 场` : ''}` : chapter.lastError ? '上次失败' : `${formatCount(chapter.charCount)} 字`}
                 </span>
-              </label>
+                {imported && onReanalyzeChapter ? (
+                  <button
+                    className="button ghost-button chapter-reanalyze-btn"
+                    type="button"
+                    title="原地重拆本章场景，保留全部已锁定角色音色与其他章节音频"
+                    onClick={() => onReanalyzeChapter(chapter)}
+                  >
+                    <RefreshCw size={11} />重拆本章
+                  </button>
+                ) : null}
+              </div>
             );
           })}
         </div>

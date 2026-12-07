@@ -372,6 +372,116 @@ paths:
         '200':
           description: OK
         '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/restore:
+    post:
+      operationId: postProjectsRestore
+      tags: [production]
+      summary: 恢复已归档作品
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/exports:
+    get:
+      operationId: getProjectsExports
+      tags: [export]
+      summary: 列出该作品的全部成片导出历史（整集、分集、单场）
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/exports/{exportId}:
+    delete:
+      operationId: deleteProjectsExport
+      tags: [export]
+      summary: 删除单条成片记录及磁盘 MP3 与来源清单文件
+      parameters:
+        - { $ref: '#/components/parameters/projectId' }
+        - { name: exportId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/exports:
+    get:
+      operationId: getAllExports
+      tags: [export]
+      summary: 列出本地全部作品的成片导出历史
+      responses:
+        '200': { description: OK }
+  /api/storage/summary:
+    get:
+      operationId: getStorageSummary
+      tags: [production]
+      summary: 统计媒体、参考音、缓存、成片与数据库磁盘占用
+      responses:
+        '200': { description: OK }
+  /api/storage/cleanup:
+    post:
+      operationId: postStorageCleanup
+      tags: [production]
+      summary: 安全清理未引用缓存、孤立媒体与预混临时文件（保护在用与归档作品和声优库）
+      responses:
+        '200': { description: OK }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/episodes:
+    put:
+      operationId: putProjectsEpisodes
+      tags: [production]
+      summary: 保存作品的分集编排列表
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: OK }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/episodes/auto-group:
+    post:
+      operationId: postProjectsEpisodesAutoGroup
+      tags: [production]
+      summary: 按章节、场数或字数自动将场景编组为分集
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: OK }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/scenes/{sceneId}/reanalyze:
+    post:
+      operationId: postProjectsScenesReanalyze
+      tags: [production]
+      summary: 原地重拆指定场景并保留全部角色已锁定音色与其他场景音频
+      parameters:
+        - { $ref: '#/components/parameters/projectId' }
+        - { name: sceneId, in: path, required: true, schema: { type: string } }
+      responses:
+        '202': { description: 已入队 }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/book-imports/{bookId}/chapters/{index}:
+    get:
+      operationId: getBookImportChapter
+      tags: [production]
+      summary: 读取已保存书籍的指定章节正文与导入状态
+      parameters:
+        - { name: bookId, in: path, required: true, schema: { type: string } }
+        - { name: index, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/book-imports/{bookId}/chapters/{index}/reanalyze:
+    post:
+      operationId: postBookImportChapterReanalyze
+      tags: [production]
+      summary: 原地重拆已导入章节并保留所有角色已锁定参考音色
+      parameters:
+        - { name: bookId, in: path, required: true, schema: { type: string } }
+        - { name: index, in: path, required: true, schema: { type: integer } }
+      responses:
+        '202': { description: 已入队 }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/export-precheck:
     get:
       operationId: getProjectsExportPrecheck
@@ -384,6 +494,7 @@ paths:
       parameters:
         - { $ref: '#/components/parameters/projectId' }
         - { name: sceneId, in: query, required: false, schema: { type: string } }
+        - { name: episodeId, in: query, required: false, schema: { type: string } }
       responses:
         '200':
           description: OK
@@ -730,6 +841,15 @@ components:
         - CHARACTER_MERGE_INVALID  # 400，角色合并参数无效
         - CANNOT_MERGE_NARRATOR    # 400，禁止删除旁白角色
         - ONE_CLICK_RUNNING        # 409，一键成片运行中，暂不可变更结构
+        - PROJECT_INVALID          # 400，作品名称或参数无效
+        - PROJECT_HAS_ACTIVE_TASKS # 409，作品仍有排队或运行中的任务，暂不可彻底删除
+        - EPISODE_NOT_FOUND        # 404，分集不存在
+        - EPISODE_EMPTY            # 400，分集尚未分配场景
+        - EPISODE_INVALID          # 400，分集参数无效
+        - EXPORT_NOT_FOUND         # 404，导出成片不存在
+        - CLEANUP_BLOCKED_BY_ACTIVE_TASK # 409，存在进行中的制作任务，暂不可清理磁盘
+        - SCENE_TEXT_EMPTY         # 400，重拆场景文本为空
+        - SCENE_TEXT_TOO_LONG      # 400，重拆场景文本超过长度上限
     WarningCode:
       type: string
       description: 响应 warnings[] 里的代码（请求成功，只是提示）

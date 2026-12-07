@@ -1,7 +1,8 @@
-import { BookOpenText, Library, Settings, ShieldCheck, SlidersHorizontal, Users } from 'lucide-react';
+import { BookOpenText, FolderKanban, Library, Settings, ShieldCheck, SlidersHorizontal, Users } from 'lucide-react';
 import { IconButton } from './IconButton';
 
 const navItems = [
+  { id: 'projects', label: '作品中心', icon: FolderKanban },
   { id: 'studio', label: '场景导演', icon: BookOpenText },
   { id: 'voices', label: '角色音色', icon: Users },
   { id: 'sounds', label: '声音素材', icon: Library },

@@ -139,7 +139,7 @@ export function probeFfmpeg() {
 
 // Project/scene ids come from project state, which the browser can write;
 // strip anything path-unsafe before using them in output filenames.
-const safeId = (value) => String(value || '').replace(/[^A-Za-z0-9_-]/g, '-') || 'item';
+export const safeId = (value) => String(value || '').replace(/[^A-Za-z0-9_-]/g, '-') || 'item';
 
 async function mapWithConcurrency(items, limit, worker) {
   const results = new Array(items.length);
@@ -400,7 +400,8 @@ export async function exportSceneTimeline({ projectId, scene, targetLufs = -16 }
   const output = path.join(EXPORT_DIR, `${safeId(projectId)}-${safeId(scene.id)}-${safeTitle}.mp3`);
   const rendered = await renderTimeline(scene, output, { targetLufs, normalize: true, tailPadMs: 350 });
   const loudness = await measureLoudness(output);
-  return { url: `/media/exports/${path.basename(output)}`, name: path.basename(output), durationMs: rendered.durationMs, trackCount: rendered.tracks.length, missingLineIds: rendered.missing, segments: timelineSegments(rendered, { sceneId: scene.id }), targetLufs, ...loudness };
+  const sizeBytes = await stat(output).then((info) => info.size).catch(() => 0);
+  return { url: `/media/exports/${path.basename(output)}`, name: path.basename(output), sizeBytes, durationMs: rendered.durationMs, trackCount: rendered.tracks.length, missingLineIds: rendered.missing, segments: timelineSegments(rendered, { sceneId: scene.id }), targetLufs, ...loudness };
 }
 
 export async function renderScenePreview({ projectId, scene }) {
@@ -435,31 +436,76 @@ export function assertDialogueFilesPresent(scenes) {
   throw error;
 }
 
-export async function exportProjectTimeline({ project, targetLufs = -16, onProgress, shouldCancel }) {
+function selectScopedScenes(project, { episodeId = '', sceneIds = null } = {}) {
+  const allScenes = project?.state?.scenes || [];
+  if (episodeId) {
+    const episode = (project?.state?.episodes || []).find((item) => item.id === episodeId);
+    if (!episode) {
+      const error = new Error('分集不存在');
+      error.status = 404;
+      error.code = 'EPISODE_NOT_FOUND';
+      throw error;
+    }
+    const byId = new Map(allScenes.map((scene) => [scene.id, scene]));
+    const scoped = (episode.sceneIds || []).map((id) => byId.get(id)).filter(Boolean);
+    return { scenes: scoped, episode, scope: 'episode' };
+  }
+  if (Array.isArray(sceneIds) && sceneIds.length) {
+    const byId = new Map(allScenes.map((scene) => [scene.id, scene]));
+    const scoped = sceneIds.map((id) => byId.get(id)).filter(Boolean);
+    return { scenes: scoped, episode: null, scope: 'subset' };
+  }
+  return { scenes: allScenes, episode: null, scope: 'full' };
+}
+
+export async function exportProjectTimeline({ project, targetLufs = -16, episodeId = '', sceneIds = null, onProgress, shouldCancel }) {
   await ensureRuntime();
+  const { scenes: scopedScenes, episode, scope } = selectScopedScenes(project, { episodeId, sceneIds });
   const renderedScenes = [];
-  const eligible = (project.state.scenes || []).filter((scene) => scene.lines?.some((line) => line.type === 'dialogue' && line.audioUrl));
-  if (!eligible.length) throw new Error('整部作品没有可导出的对白音频');
+  const eligible = scopedScenes.filter((scene) => scene.lines?.some((line) => line.type === 'dialogue' && line.audioUrl));
+  if (!eligible.length) throw new Error(episode ? `分集「${episode.title}」还没有可导出的对白音频` : '整部作品没有可导出的对白音频');
   assertDialogueFilesPresent(eligible);
-  const manifest = path.join(EXPORT_DIR, `${safeId(project.id)}-episode-concat.txt`);
+  const runTag = episode ? `ep-${safeId(episode.id)}` : 'episode';
+  const manifest = path.join(EXPORT_DIR, `${safeId(project.id)}-${runTag}-concat.txt`);
   try {
     for (let index = 0; index < eligible.length; index += 1) {
-      if (shouldCancel?.()) { const error = new Error('整集导出已取消'); error.code = 'TASK_CANCELLED'; throw error; }
+      if (shouldCancel?.()) { const error = new Error(episode ? `分集「${episode.title}」导出已取消` : '整集导出已取消'); error.code = 'TASK_CANCELLED'; throw error; }
       const scene = eligible[index];
       onProgress?.({ current: index + 1, total: eligible.length, progress: 8 + Math.round(index / eligible.length * 72), message: `正在混音场景 ${index + 1} / ${eligible.length}` });
-      const output = path.join(EXPORT_DIR, `${safeId(project.id)}-${safeId(scene.id)}-episode.wav`);
+      const output = path.join(EXPORT_DIR, `${safeId(project.id)}-${runTag}-${safeId(scene.id)}.wav`);
       const rendered = await renderTimeline(scene, output, { normalize: false, tailPadMs: EPISODE_TAIL_PAD_MS });
       renderedScenes.push({ scene, output, rendered });
     }
     await writeFile(manifest, renderedScenes.map(({ output }) => `file '${output.replaceAll("'", "'\\''")}'`).join('\n'));
-    onProgress?.({ current: eligible.length, total: eligible.length, progress: 88, message: '正在统一整集响度与峰值' });
+    onProgress?.({ current: eligible.length, total: eligible.length, progress: 88, message: episode ? `正在统一「${episode.title}」响度与峰值` : '正在统一整集响度与峰值' });
     const safeName = String(project.name || '未命名作品').replace(/[\\/:*?"<>|]/g, '-');
-    const output = path.join(EXPORT_DIR, `${safeId(project.id)}-${safeName}-整集.mp3`);
+    const safeEpTitle = episode ? String(episode.title || `第${episode.number || 1}集`).replace(/[\\/:*?"<>|]/g, '-').slice(0, 60) : '';
+    const filename = episode
+      ? `${safeId(project.id)}-ep-${safeId(episode.id)}-${safeName}-${safeEpTitle}.mp3`
+      : scope === 'subset'
+        ? `${safeId(project.id)}-subset-${safeName}.mp3`
+        : `${safeId(project.id)}-${safeName}-整集.mp3`;
+    const output = path.join(EXPORT_DIR, filename);
     await run('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', manifest, '-af', `loudnorm=I=${targetLufs}:TP=-1:LRA=11,alimiter=limit=0.95`, '-ar', '48000', '-ac', '2', '-codec:a', 'libmp3lame', '-b:a', '192k', output]);
     const durationMs = renderedScenes.reduce((sum, item) => sum + item.rendered.durationMs, 0);
     const { scenes, segments } = episodeLayout(renderedScenes.map(({ scene, rendered }) => ({ scene, rendered })));
     const loudness = await measureLoudness(output);
-    return { url: `/media/exports/${path.basename(output)}`, name: path.basename(output), durationMs, sceneCount: renderedScenes.length, trackCount: renderedScenes.reduce((sum, item) => sum + item.rendered.tracks.length, 0), scenes, segments, missingLineIds: renderedScenes.flatMap((item) => item.rendered.missing), targetLufs, ...loudness };
+    const sizeBytes = await stat(output).then((info) => info.size).catch(() => 0);
+    return {
+      url: `/media/exports/${path.basename(output)}`,
+      name: path.basename(output),
+      sizeBytes,
+      scope,
+      ...(episode ? { episodeId: episode.id, episodeTitle: episode.title, episodeNumber: episode.number } : {}),
+      durationMs,
+      sceneCount: renderedScenes.length,
+      trackCount: renderedScenes.reduce((sum, item) => sum + item.rendered.tracks.length, 0),
+      scenes,
+      segments,
+      missingLineIds: renderedScenes.flatMap((item) => item.rendered.missing),
+      targetLufs,
+      ...loudness,
+    };
   } finally {
     // Per-scene intermediate WAVs and the concat manifest are only inputs to
     // the final encode; never leave them behind.
@@ -491,11 +537,12 @@ function episodeLayout(items) {
  * as the export skips them; a scene whose timeline can't be resolved is
  * reported in skippedScenes with the reason.
  */
-export async function resolveProjectTimeline(project) {
+export async function resolveProjectTimeline(project, options = {}) {
+  const { scenes: scopedScenes, episode } = selectScopedScenes(project, options);
   const items = [];
   const missingLineIds = [];
   const skippedScenes = [];
-  for (const scene of project.state?.scenes || []) {
+  for (const scene of scopedScenes) {
     if (!scene.lines?.some((line) => line.type === 'dialogue' && line.audioUrl)) { skippedScenes.push({ sceneId: scene.id, reason: 'NO_DIALOGUE_AUDIO' }); continue; }
     try {
       const resolved = await resolveSceneTimeline(scene);
@@ -504,7 +551,7 @@ export async function resolveProjectTimeline(project) {
     } catch (error) { skippedScenes.push({ sceneId: scene.id, reason: 'TIMELINE_INVALID', message: error.message }); }
   }
   const layout = episodeLayout(items);
-  return { ...layout, missingLineIds, skippedScenes };
+  return { ...layout, missingLineIds, skippedScenes, ...(episode ? { episodeId: episode.id, episodeTitle: episode.title } : {}) };
 }
 
 export const runtimePaths = { MEDIA_DIR, EXPORT_DIR };

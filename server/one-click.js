@@ -28,7 +28,7 @@ import { voiceDirectability } from './directable-voices.js';
 import { mergeAnalyzedCharacters, normalizeAge, normalizeGender } from './character-meta.js';
 import { buildGenerationRequests } from '../shared/generation-requests.mjs';
 import { BREEZE_FALLBACK_TRANSCRIPT, pickReferenceTranscript } from '../shared/reference-transcript.mjs';
-import { getDefaultNarratorVoice, getPersistentTask, getProject, updatePersistentTask, updateProject } from './database.js';
+import { getDefaultNarratorVoice, getPersistentTask, getProject, recordProjectExport, updatePersistentTask, updateProject } from './database.js';
 import { exportProjectTimeline, inspectProjectMedia, runtimePaths } from './media-store.js';
 import { validateSoundConfig } from './model-adapters.js';
 import { analyzeNovel } from './story-analyzer.js';
@@ -878,6 +878,25 @@ export async function runOneClickPipeline(task, config, deps = {}) {
       }
     } catch { /* attribution is best-effort; the export itself is done */ }
     done('导出');
+    const finalStaleCount = staleLineCount(config, finalProject);
+    try {
+      recordProjectExport({
+        projectId: task.projectId,
+        scope: 'full',
+        title: `${finalProject?.name || '作品'} · 整集`,
+        filename: report.name,
+        url: report.url,
+        attributionUrl,
+        durationMs: report.durationMs,
+        sceneCount: report.sceneCount,
+        trackCount: report.trackCount || 0,
+        sizeBytes: report.sizeBytes || 0,
+        lufs: report.lufs ?? null,
+        targetLufs: report.targetLufs ?? config.targetLufs ?? null,
+        staleLineCount: finalStaleCount,
+        taskId: task.id,
+      });
+    } catch { /* export history write is best-effort */ }
     updatePersistentTask(task.id, {
       status: 'completed', progress: 100, completedAt: Date.now(),
       message: `一键成片完成：${report.sceneCount} 个场景已导出${castNote}${soundNote}${cacheNote}${attention.length ? `，${attention.length} 项待处理` : ''}${attentionNote}`,
@@ -885,7 +904,7 @@ export async function runOneClickPipeline(task, config, deps = {}) {
         url: report.url, name: report.name, ...(attributionUrl ? { attributionUrl } : {}),
         sceneCount: report.sceneCount, durationMs: report.durationMs, scenes: report.scenes || [], segments: report.segments || [],
         lufs: report.lufs ?? null, lufsReason: report.lufsReason ?? null, targetLufs: report.targetLufs ?? config.targetLufs ?? null,
-        staleLineCount: staleLineCount(config, finalProject), attention, stages: completedStages,
+        staleLineCount: finalStaleCount, attention, stages: completedStages,
         ...(breezeAutoCast ? { breezeAutoCast } : {}),
         ...(soundSummary ? { soundSummary } : {}),
         billedCharacters: billing.billedCharacters ?? null, freshCount: billing.freshCount ?? 0, cacheHits: billing.cacheHits ?? 0, missingUsageCount: billing.missingUsageCount ?? 0, results: billing.lineResults || [],

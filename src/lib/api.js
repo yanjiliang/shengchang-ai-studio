@@ -11,6 +11,7 @@ export const api = {
   getConfig: () => apiRequest('/api/config'),
   saveConfig: (config) => apiRequest('/api/config', { method: 'PUT', body: JSON.stringify(config) }),
   testLlm: (config) => apiRequest('/api/config/test-llm', { method: 'POST', body: JSON.stringify(config) }),
+  testSfx: (config) => apiRequest('/api/config/test-sfx', { method: 'POST', body: JSON.stringify(config) }),
   listProjects: ({ includeArchived = false } = {}) => apiRequest(`/api/projects${includeArchived ? '?includeArchived=1' : ''}`),
   createProject: (input) => apiRequest('/api/projects', { method: 'POST', body: JSON.stringify(input) }),
   getProject: (projectId) => apiRequest(`/api/projects/${projectId}`),

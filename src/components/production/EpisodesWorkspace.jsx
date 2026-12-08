@@ -10,6 +10,7 @@ import { useSingleAudio } from '../../lib/useSingleAudio.js';
 import {
   episodeStats, normalizeEpisodes, resolveEpisodeScenes, unassignedScenes,
 } from '../../../shared/episodes.mjs';
+import { SCENE_CROSSFADE_OPTIONS } from '../../../shared/mix-defaults.mjs';
 
 function formatDuration(ms) {
   const totalSec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
@@ -25,6 +26,7 @@ export function EpisodesWorkspace({
   onExportEpisode,
   onGenerateMissing,
   onOpenScene,
+  onUpdateMixSettings,
   generating = false,
   exporting = false,
   exportLocked = false,
@@ -166,6 +168,20 @@ export function EpisodesWorkspace({
           </button>
         </div>
         <div className="episodes-toolbar-right">
+          {onUpdateMixSettings ? (() => {
+            const currentCrossfadeMs = Math.max(0, Number(project.state?.mixSettings?.sceneCrossfadeMs) || 0);
+            const choices = SCENE_CROSSFADE_OPTIONS.some((item) => item.ms === currentCrossfadeMs)
+              ? SCENE_CROSSFADE_OPTIONS
+              : [...SCENE_CROSSFADE_OPTIONS, { label: `自定义 · ${(currentCrossfadeMs / 1000).toFixed(1)} 秒`, ms: currentCrossfadeMs }];
+            return (
+              <label className="crossfade-select" title="整集/分集导出时相邻场景间的等功率交叉淡化时长">
+                <span>场景转场</span>
+                <select value={currentCrossfadeMs} onChange={(event) => onUpdateMixSettings({ sceneCrossfadeMs: Number(event.target.value) })}>
+                  {choices.map((item) => <option key={item.ms} value={item.ms}>{item.label}</option>)}
+                </select>
+              </label>
+            );
+          })() : null}
           {exportLocked ? <span className="export-lock-note" role="status">{EXPORT_LOCK_TEXT}</span> : null}
           <button className="button secondary-button" type="button" disabled={exporting || exportLocked} onClick={() => onExportEpisode({})}>
             <Download size={14} />导出整部作品（{scenes.length} 场）

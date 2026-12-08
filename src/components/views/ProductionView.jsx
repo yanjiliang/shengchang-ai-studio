@@ -7,7 +7,20 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import { billingSummary, billingText, missingUsageText, resultBilledCharacters, resultVoiceId } from '../../lib/billing';
 import { defaultMix, rulerTicks, timelinePreview } from '../../lib/timeline';
-import { DISTANCE_OPTIONS, normalizeDistance } from '../../../shared/mix-defaults.mjs';
+import {
+  DISTANCE_OPTIONS,
+  GAP_PRESETS,
+  MAX_GAP_AFTER_MS,
+  MIN_GAP_AFTER_MS,
+  PAN_MOTION_PRESETS,
+  PAN_PRESETS,
+  SCENE_CROSSFADE_OPTIONS,
+  clampGapAfterMs,
+  clampPan,
+  normalizeDistance,
+  panLabel,
+  resolvePanRange,
+} from '../../../shared/mix-defaults.mjs';
 import { ReviewMode } from '../review/ReviewMode';
 import { EpisodesWorkspace } from '../production/EpisodesWorkspace';
 import { singleAudio } from '../../lib/single-audio.js';
@@ -48,6 +61,18 @@ function MixInspector({ line, media, onUpdate }) {
   if (!line) return <aside className="mix-inspector"><div className="mix-empty"><SlidersHorizontal size={24} /><p>选择一条轨道编辑混音参数。</p></div></aside>;
   const mix = defaultMix(line);
   const update = (field, value) => onUpdate(line.id, { mix: { ...mix, [field]: value } });
+  const updateMany = (patch) => onUpdate(line.id, { mix: { ...mix, ...patch } });
+  const panRange = resolvePanRange(mix);
+  const panMotionId = !panRange.moving
+    ? 'static'
+    : (PAN_MOTION_PRESETS.find((preset) => preset.id !== 'static'
+      && Math.abs(preset.pan - panRange.pan) < 0.08
+      && Math.abs(preset.panEnd - panRange.panEnd) < 0.08)?.id || 'custom');
+  const applyPanMotion = (id) => {
+    if (id === 'static') { updateMany({ panEnd: '' }); return; }
+    const preset = PAN_MOTION_PRESETS.find((item) => item.id === id);
+    if (preset) updateMany({ pan: preset.pan, panEnd: preset.panEnd });
+  };
   const sourceUrl = line.audioUrl || line.assetUrl;
   const sourceDurationMs = media?.durationMs || 0;
   const previewStartMs = Math.min(numberValue(mix.trimStartMs, 0), Math.max(0, sourceDurationMs - 20));
@@ -73,22 +98,55 @@ function MixInspector({ line, media, onUpdate }) {
         <label><span>裁切开始（秒）</span><input type="number" min="0" max={sourceDurationMs ? sourceDurationMs / 1000 : undefined} step="0.01" value={mix.trimStartMs / 1000} disabled={!media?.ok} onChange={(event) => update('trimStartMs', Math.round(numberValue(event.target.value, 0) * 1000))} /></label>
         <label><span>裁切结束（秒）</span><input type="number" min={mix.trimStartMs / 1000 + 0.02} max={sourceDurationMs ? sourceDurationMs / 1000 : undefined} step="0.01" value={mix.trimEndMs === '' ? '' : mix.trimEndMs / 1000} placeholder={sourceDurationMs ? String(sourceDurationMs / 1000) : '素材原长'} disabled={!media?.ok} onChange={(event) => update('trimEndMs', event.target.value === '' ? '' : Math.round(numberValue(event.target.value, sourceDurationMs / 1000) * 1000))} /></label>
         <label><span>增益（dB）</span><input type="number" min="-60" max="12" step="1" value={mix.gainDb} onChange={(event) => update('gainDb', numberValue(event.target.value, 0))} /></label>
-        <label><span>声像（-1 到 1）</span><input type="number" min="-1" max="1" step="0.1" value={mix.pan} onChange={(event) => update('pan', numberValue(event.target.value, 0))} /></label>
         <label><span>淡入（秒）</span><input type="number" min="0" step="0.1" value={mix.fadeInMs / 1000} onChange={(event) => update('fadeInMs', Math.round(numberValue(event.target.value, 0) * 1000))} /></label>
         <label><span>淡出（秒）</span><input type="number" min="0" step="0.1" value={mix.fadeOutMs / 1000} onChange={(event) => update('fadeOutMs', Math.round(numberValue(event.target.value, 0) * 1000))} /></label>
+        <label><span>声像起点（-1~1）</span><input type="number" min="-1" max="1" step="0.1" value={panRange.pan} onChange={(event) => update('pan', clampPan(event.target.value, 0))} /></label>
+        <label><span>声像终点（移动）</span><input type="number" min="-1" max="1" step="0.1" value={mix.panEnd === '' || mix.panEnd === null || mix.panEnd === undefined ? '' : panRange.panEnd} placeholder="固定" onChange={(event) => update('panEnd', event.target.value === '' ? '' : clampPan(event.target.value, panRange.pan))} /></label>
+      </div>
+      <div className="mix-spatial-panel">
+        <div className="spatial-head"><span>立体声定位</span><b>{panLabel(panRange.pan, panRange.panEnd)}</b></div>
+        <div className="spatial-chips" role="group" aria-label="声像预设">
+          {PAN_PRESETS.map((preset) => {
+            const active = !panRange.moving && Math.abs(panRange.pan - preset.value) < 0.06;
+            return <button key={preset.label} type="button" className={`spatial-chip ${active ? 'is-active' : ''}`} onClick={() => updateMany({ pan: preset.value, panEnd: '' })}>{preset.label}</button>;
+          })}
+        </div>
+        <label className="mix-full-field">
+          <span>声像移动轨迹</span>
+          <select value={panMotionId} onChange={(event) => applyPanMotion(event.target.value)}>
+            {PAN_MOTION_PRESETS.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
+            {panMotionId === 'custom' ? <option value="custom">自定义（{panLabel(panRange.pan, panRange.panEnd)}）</option> : null}
+          </select>
+        </label>
       </div>
       {line.type === 'dialogue' ? <>
         <label className="mix-full-field"><span>说话距离（声场建模）</span><select value={normalizeDistance(line.distance)} onChange={(event) => onUpdate(line.id, { distance: event.target.value })}>{DISTANCE_OPTIONS.map((option) => <option key={option} value={option}>{option}</option>)}</select></label>
-        <label className="mix-full-field"><span>句后停顿（秒）</span><input type="number" min="0" max="10" step="0.1" value={mix.gapAfterMs / 1000} onChange={(event) => update('gapAfterMs', Math.round(numberValue(event.target.value, 0) * 1000))} /></label>
+        <div className="mix-gap-panel">
+          <label className="mix-full-field">
+            <span>句后停顿 / 抢白叠音（秒）</span>
+            <input type="number" min={MIN_GAP_AFTER_MS / 1000} max={MAX_GAP_AFTER_MS / 1000} step="0.05" value={mix.gapAfterMs / 1000} onChange={(event) => update('gapAfterMs', clampGapAfterMs(Math.round(numberValue(event.target.value, 0) * 1000)))} />
+          </label>
+          <div className="spatial-chips" role="group" aria-label="停顿节奏预设">
+            {GAP_PRESETS.map((preset) => {
+              const active = Math.abs(mix.gapAfterMs - preset.ms) <= 15;
+              return <button key={preset.label} type="button" title={preset.hint} className={`spatial-chip ${active ? 'is-active' : ''} ${preset.ms < 0 ? 'is-overlap' : ''}`} onClick={() => update('gapAfterMs', preset.ms)}>{preset.label}</button>;
+            })}
+          </div>
+          <small className="mix-field-hint">负值可让下一句提前切入，形成自然抢白或争执叠音。</small>
+        </div>
       </> : <label className="mix-check"><input type="checkbox" checked={mix.loop} onChange={(event) => update('loop', event.target.checked)} /><span>循环素材至设定时长或场景结束</span></label>}
-      <div className="mix-engine-note"><Check size={14} /><p>音乐和环境轨进入对白区间时自动闪避，动作音效保留独立瞬态；对白距离（耳语/近讲/中距/远距）在混音时自动做声场处理；导出统一执行 -1 dBTP 峰值限制。</p></div>
+      <div className="mix-engine-note"><Check size={14} /><p>音乐和环境轨进入对白区间时自动闪避，动作音效保留独立瞬态；支持立体声动态声像移动、负停顿抢白叠音与场景交叉淡化；导出统一执行 -1 dBTP 峰值限制。</p></div>
     </aside>
   );
 }
 
-function MixWorkspace({ project, mediaReport, currentSceneId, onSceneChange, onUpdateLine, onExportScene, onExportEpisode, onOneClick, oneClickBusy = null, onOpenOneClickTask, onGenerateMissing, generating, exporting, exportLocked = false, onToast }) {
+function MixWorkspace({ project, mediaReport, currentSceneId, onSceneChange, onUpdateLine, onUpdateMixSettings, onExportScene, onExportEpisode, onOneClick, oneClickBusy = null, onOpenOneClickTask, onGenerateMissing, generating, exporting, exportLocked = false, onToast }) {
   const scenes = project.state.scenes || [];
   const scene = scenes.find((item) => item.id === currentSceneId) || scenes[0];
+  const sceneCrossfadeMs = Math.max(0, Number(project.state?.mixSettings?.sceneCrossfadeMs) || 0);
+  const crossfadeChoices = SCENE_CROSSFADE_OPTIONS.some((item) => item.ms === sceneCrossfadeMs)
+    ? SCENE_CROSSFADE_OPTIONS
+    : [...SCENE_CROSSFADE_OPTIONS, { label: `自定义 · ${(sceneCrossfadeMs / 1000).toFixed(1)} 秒`, ms: sceneCrossfadeMs }];
   const [selectedId, setSelectedId] = useState(scene?.lines?.[0]?.id || '');
   const previewRef = useRef(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -125,9 +183,9 @@ function MixWorkspace({ project, mediaReport, currentSceneId, onSceneChange, onU
     <div className="production-workspace">
       <aside className="mix-scenes"><div className="section-caption">场景顺序</div>{scenes.map((item) => <button className={item.id === scene?.id ? 'is-active' : ''} type="button" key={item.id} onClick={() => onSceneChange(item.id)}><span>{item.number}</span><div><strong>{item.title}</strong><small>{item.lines?.filter((line) => line.audioUrl || line.assetUrl).length || 0} 条可渲染轨道</small></div></button>)}</aside>
       <section className="mix-timeline">
-        <header><div><span>当前时间轴</span><h3>{scene?.title || '没有场景'}</h3><p>对白自动顺排，动作音效默认锚定脚本位置，环境声与音乐铺底；填写入点后可精确覆盖。</p>{missingDialogue || invalidFileCount ? <div className="mix-readiness">{missingDialogue ? <span>{missingDialogue} 句待生成</span> : null}{invalidFileCount ? <span className="is-warning">{invalidFileCount} 个文件无法读取</span> : null}</div> : null}</div><div className="header-actions"><audio ref={previewRef} preload="none" onPlay={() => setPreviewPlaying(true)} onEnded={() => setPreviewPlaying(false)} onPause={() => setPreviewPlaying(false)} /><button className="button secondary-button" type="button" disabled={!renderable || invalidFileCount || previewLoading} onClick={toggleScenePreview}>{previewLoading ? <LoaderCircle size={14} className="spin" /> : previewPlaying ? <PauseCircle size={14} /> : <PlayCircle size={14} />}{previewLoading ? '正在预混' : previewPlaying ? '暂停试听' : '试听本场'}</button>{missingDialogue ? <button className="button secondary-button" type="button" disabled={generating} onClick={() => onGenerateMissing([scene.id])}>{generating ? <LoaderCircle size={14} className="spin" /> : <WandSparkles size={14} />}{generating ? '正在补全' : `补全对白 · ${missingDialogue}`}</button> : null}<button className="button secondary-button" type="button" disabled={!renderable || invalidFileCount || exporting || exportLocked} aria-describedby={exportLocked ? 'mix-export-lock' : undefined} onClick={() => onExportScene(scene.id)}><Download size={14} />导出本场</button><button className="button secondary-button" type="button" disabled={!voicedScenes || exporting || exportLocked} aria-describedby={exportLocked ? 'mix-export-lock' : undefined} onClick={onExportEpisode}>{exporting ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}{exporting ? '正在渲染' : `导出整集 · ${voicedScenes} 场`}</button>{exportLocked ? <span id="mix-export-lock" className="export-lock-note" role="status">{EXPORT_LOCK_TEXT}</span> : null}{oneClickBusy ? <button className="button secondary-button one-click-busy" type="button" aria-busy="true" onClick={() => onOpenOneClickTask?.(oneClickBusy.taskId)} title={ONE_CLICK_BUSY_TITLE}><LoaderCircle size={14} className="spin" />{oneClickBusy.label}</button> : <button className="button primary-button" type="button" disabled={exporting} onClick={onOneClick} title="自动拆解、配音色、生成、自动配素材、体检并导出整集"><WandSparkles size={14} />一键成片</button>}</div></header>
+        <header><div><span>当前时间轴</span><h3>{scene?.title || '没有场景'}</h3><p>对白自动顺排（支持负停顿抢白叠音），动作音效默认锚定脚本位置，环境声与音乐铺底；支持立体声动态声像与场景交叉淡化。</p>{missingDialogue || invalidFileCount ? <div className="mix-readiness">{missingDialogue ? <span>{missingDialogue} 句待生成</span> : null}{invalidFileCount ? <span className="is-warning">{invalidFileCount} 个文件无法读取</span> : null}</div> : null}</div><div className="header-actions"><audio ref={previewRef} preload="none" onPlay={() => setPreviewPlaying(true)} onEnded={() => setPreviewPlaying(false)} onPause={() => setPreviewPlaying(false)} />{onUpdateMixSettings ? <label className="crossfade-select" title="整集/分集导出时相邻场景间的等功率交叉淡化时长"><span>场景转场</span><select value={sceneCrossfadeMs} onChange={(event) => onUpdateMixSettings({ sceneCrossfadeMs: Number(event.target.value) })}>{crossfadeChoices.map((item) => <option key={item.ms} value={item.ms}>{item.label}</option>)}</select></label> : null}<button className="button secondary-button" type="button" disabled={!renderable || invalidFileCount || previewLoading} onClick={toggleScenePreview}>{previewLoading ? <LoaderCircle size={14} className="spin" /> : previewPlaying ? <PauseCircle size={14} /> : <PlayCircle size={14} />}{previewLoading ? '正在预混' : previewPlaying ? '暂停试听' : '试听本场'}</button>{missingDialogue ? <button className="button secondary-button" type="button" disabled={generating} onClick={() => onGenerateMissing([scene.id])}>{generating ? <LoaderCircle size={14} className="spin" /> : <WandSparkles size={14} />}{generating ? '正在补全' : `补全对白 · ${missingDialogue}`}</button> : null}<button className="button secondary-button" type="button" disabled={!renderable || invalidFileCount || exporting || exportLocked} aria-describedby={exportLocked ? 'mix-export-lock' : undefined} onClick={() => onExportScene(scene.id)}><Download size={14} />导出本场</button><button className="button secondary-button" type="button" disabled={!voicedScenes || exporting || exportLocked} aria-describedby={exportLocked ? 'mix-export-lock' : undefined} onClick={onExportEpisode}>{exporting ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}{exporting ? '正在渲染' : `导出整集 · ${voicedScenes} 场`}</button>{exportLocked ? <span id="mix-export-lock" className="export-lock-note" role="status">{EXPORT_LOCK_TEXT}</span> : null}{oneClickBusy ? <button className="button secondary-button one-click-busy" type="button" aria-busy="true" onClick={() => onOpenOneClickTask?.(oneClickBusy.taskId)} title={ONE_CLICK_BUSY_TITLE}><LoaderCircle size={14} className="spin" />{oneClickBusy.label}</button> : <button className="button primary-button" type="button" disabled={exporting} onClick={onOneClick} title="自动拆解、配音色、生成、自动配素材、体检并导出整集"><WandSparkles size={14} />一键成片</button>}</div></header>
         <div className="timeline-ruler">{rulerTicks(timeline.totalMs).map((second) => <span key={second}>{formatDuration(second * 1000)}</span>)}</div>
-        <div className="timeline-tracks">{timeline.tracks.map(({ line, startMs, durationMs, hasAudio }) => { const Icon = typeIcons[line.type] || Volume2; const mix = defaultMix(line); const distance = line.type === 'dialogue' ? normalizeDistance(line.distance) : ''; const distanceTag = distance && distance !== '近讲' ? ` · ${distance}` : ''; const span = Math.max(1, timeline.totalMs); return <button className={`timeline-track is-${line.type} ${selectedId === line.id ? 'is-selected' : ''} ${hasAudio ? '' : 'is-missing'}`} type="button" key={line.id} onClick={() => setSelectedId(line.id)}><span className="track-label"><Icon size={13} /><strong>{line.speaker || line.label || typeNames[line.type]}</strong><small>{hasAudio ? `${mix.gainDb} dB${distanceTag}` : missingLabel(line)}</small></span><span className="track-lane"><i style={{ left: `${(startMs / span) * 100}%`, width: `${Math.max(1.5, (durationMs / span) * 100)}%` }}><b>{hasAudio ? line.text : missingLabel(line)}</b></i></span></button>; })}</div>
+        <div className="timeline-tracks">{timeline.tracks.map(({ line, startMs, durationMs, hasAudio }) => { const Icon = typeIcons[line.type] || Volume2; const mix = defaultMix(line); const distance = line.type === 'dialogue' ? normalizeDistance(line.distance) : ''; const distanceTag = distance && distance !== '近讲' ? ` · ${distance}` : ''; const panRange = resolvePanRange(mix); const panTag = panRange.moving || Math.abs(panRange.pan) >= 0.05 ? ` · ${panLabel(panRange.pan, panRange.panEnd)}` : ''; const overlap = line.type === 'dialogue' && Number(mix.gapAfterMs) < 0; const overlapTag = overlap ? ' · 抢白' : ''; const span = Math.max(1, timeline.totalMs); return <button className={`timeline-track is-${line.type} ${selectedId === line.id ? 'is-selected' : ''} ${hasAudio ? '' : 'is-missing'} ${overlap ? 'is-overlapping' : ''}`} type="button" key={line.id} onClick={() => setSelectedId(line.id)}><span className="track-label"><Icon size={13} /><strong>{line.speaker || line.label || typeNames[line.type]}</strong><small>{hasAudio ? `${mix.gainDb} dB${distanceTag}${panTag}${overlapTag}` : missingLabel(line)}</small></span><span className="track-lane"><i style={{ left: `${(startMs / span) * 100}%`, width: `${Math.max(1.5, (durationMs / span) * 100)}%` }}><b>{hasAudio ? line.text : missingLabel(line)}</b></i></span></button>; })}</div>
       </section>
       <MixInspector line={selected} media={selectedMedia} onUpdate={onUpdateLine} />
     </div>
@@ -184,7 +242,7 @@ function PronunciationDictionary({ entries, onChange }) {
   return <section className="dictionary-view"><div className="dictionary-head"><div><h3>项目发音词典</h3><p>合成前按顺序替换文本，用于多音字、人名、地名和特殊读法。替换后的文本参与缓存计算。</p></div><span>{entries.length} 条规则</span></div><div className="dictionary-form"><label><span>原文词语</span><input value={term} placeholder="例如：重庆" onChange={(event) => setTerm(event.target.value)} /></label><label><span>送入模型的读法</span><input value={replacement} placeholder="例如：重 庆" onChange={(event) => setReplacement(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') add(); }} /></label><button className="button primary-button" type="button" disabled={!term.trim() || !replacement.trim()} onClick={add}><Save size={14} />添加规则</button></div><div className="dictionary-table"><div className="dictionary-table-head"><span>原文</span><span>合成读法</span><span>作用范围</span><span /></div>{entries.map((entry) => <article key={entry.id}><strong>{entry.term}</strong><span>{entry.replacement}</span><small>当前作品全部场景</small><button type="button" aria-label={`删除${entry.term}`} onClick={() => onChange(entries.filter((item) => item.id !== entry.id))}><Trash2 size={14} /></button></article>)}{entries.length === 0 ? <div className="dictionary-empty"><BookType size={22} /><p>还没有发音规则。没有规则时，原文将直接送入语音模型。</p></div> : null}</div></section>;
 }
 
-export function ProductionView({ project, mediaReport, currentSceneId, onSceneChange, onUpdateLine, onUpdateDictionary, onSaveEpisodes, onAutoGroupEpisodes, onExportScene, onExportEpisode, exportLocked = false, onOneClick, oneClickToken, oneClickTaskId = '', oneClickBusy = null, projectRefreshToken = 0, onGenerateMissing, generating, exporting, taskRefreshToken, onToast, onUpdateAnyLine, onLineAccepted, onRefreshProject = null, onSaveNow, onRegenerateLines, initialTab = 'mix', initialReviewFilter = 'all', hideBilling = false, breezeMode = false, breeze = null, onOpenStudio }) {
+export function ProductionView({ project, mediaReport, currentSceneId, onSceneChange, onUpdateLine, onUpdateDictionary, onUpdateMixSettings, onSaveEpisodes, onAutoGroupEpisodes, onExportScene, onExportEpisode, exportLocked = false, onOneClick, oneClickToken, oneClickTaskId = '', oneClickBusy = null, projectRefreshToken = 0, onGenerateMissing, generating, exporting, taskRefreshToken, onToast, onUpdateAnyLine, onLineAccepted, onRefreshProject = null, onSaveNow, onRegenerateLines, initialTab = 'mix', initialReviewFilter = 'all', hideBilling = false, breezeMode = false, breeze = null, onOpenStudio }) {
   const [tab, setTab] = useState(initialTab);
   useEffect(() => { setTab(initialTab); }, [initialTab]);
   // 同一时间只播一段：切换标签页就停。
@@ -198,5 +256,5 @@ export function ProductionView({ project, mediaReport, currentSceneId, onSceneCh
   useEffect(() => { if (oneClickToken) { setTab('tasks'); setHighlightTaskId(oneClickTaskId); } }, [oneClickToken]);
   // 一键成片在跑时按钮变成进度，点它 = 去任务历史看那条（不会再开一次）。
   const openOneClickTask = (taskId) => { setHighlightTaskId(taskId || ''); setTab('tasks'); };
-  return <main className={`asset-view production-view ${tab === 'review' ? 'is-review' : ''}`}><header className="view-header"><div><span className="view-kicker">从场景音频到完整成片</span><h2>制作中心</h2><p>时间轴混音、分集编排与导出、持久任务与发音控制。</p></div><strong className="production-current">{tabTitle}</strong></header><nav className="production-tabs" aria-label="制作中心功能">{tabs.map(({ id, label, icon: Icon }) => <button className={tab === id ? 'is-active' : ''} type="button" key={id} aria-current={tab === id ? 'page' : undefined} onClick={() => setTab(id)}><Icon size={14} />{label}</button>)}</nav>{tab === 'review' ? <ReviewMode project={project} exportLocked={exportLocked} breezeMode={breezeMode} breeze={breeze} batchRunning={generating} onUpdateAnyLine={onUpdateAnyLine} onAccepted={onLineAccepted} onRefreshProject={onRefreshProject || onLineAccepted} onSaveNow={onSaveNow} onGoProduce={onOpenStudio} onRegenerateLines={onRegenerateLines} onFinishPending={oneClickBusy ? null : onOneClick} initialFilter={initialReviewFilter} refreshToken={projectRefreshToken} /> : null}{tab === 'episodes' ? <EpisodesWorkspace project={project} mediaReport={mediaReport} onSaveEpisodes={onSaveEpisodes} onAutoGroupEpisodes={onAutoGroupEpisodes} onExportEpisode={onExportEpisode} onGenerateMissing={onGenerateMissing} onOpenScene={(sceneId) => { onSceneChange(sceneId); setTab('mix'); }} generating={generating} exporting={exporting} exportLocked={exportLocked} refreshToken={taskRefreshToken} onToast={onToast} /> : null}{tab === 'mix' ? <MixWorkspace project={project} mediaReport={mediaReport} currentSceneId={currentSceneId} onSceneChange={onSceneChange} onUpdateLine={onUpdateLine} onExportScene={onExportScene} onExportEpisode={() => onExportEpisode({})} exportLocked={exportLocked} onOneClick={onOneClick} oneClickBusy={oneClickBusy} onOpenOneClickTask={openOneClickTask} onGenerateMissing={onGenerateMissing} generating={generating} exporting={exporting} onToast={onToast} /> : null}{tab === 'tasks' ? <TaskHistory projectId={project.id} voiceContext={voiceContext} refreshToken={taskRefreshToken} highlightId={highlightTaskId} onToast={onToast} /> : null}{tab === 'dictionary' ? <PronunciationDictionary entries={project.state.pronunciationDictionary || []} onChange={onUpdateDictionary} /> : null}</main>;
+  return <main className={`asset-view production-view ${tab === 'review' ? 'is-review' : ''}`}><header className="view-header"><div><span className="view-kicker">从场景音频到完整成片</span><h2>制作中心</h2><p>时间轴混音、分集编排与导出、持久任务与发音控制。</p></div><strong className="production-current">{tabTitle}</strong></header><nav className="production-tabs" aria-label="制作中心功能">{tabs.map(({ id, label, icon: Icon }) => <button className={tab === id ? 'is-active' : ''} type="button" key={id} aria-current={tab === id ? 'page' : undefined} onClick={() => setTab(id)}><Icon size={14} />{label}</button>)}</nav>{tab === 'review' ? <ReviewMode project={project} exportLocked={exportLocked} breezeMode={breezeMode} breeze={breeze} batchRunning={generating} onUpdateAnyLine={onUpdateAnyLine} onAccepted={onLineAccepted} onRefreshProject={onRefreshProject || onLineAccepted} onSaveNow={onSaveNow} onGoProduce={onOpenStudio} onRegenerateLines={onRegenerateLines} onFinishPending={oneClickBusy ? null : onOneClick} initialFilter={initialReviewFilter} refreshToken={projectRefreshToken} /> : null}{tab === 'episodes' ? <EpisodesWorkspace project={project} mediaReport={mediaReport} onSaveEpisodes={onSaveEpisodes} onAutoGroupEpisodes={onAutoGroupEpisodes} onExportEpisode={onExportEpisode} onGenerateMissing={onGenerateMissing} onOpenScene={(sceneId) => { onSceneChange(sceneId); setTab('mix'); }} onUpdateMixSettings={onUpdateMixSettings} generating={generating} exporting={exporting} exportLocked={exportLocked} refreshToken={taskRefreshToken} onToast={onToast} /> : null}{tab === 'mix' ? <MixWorkspace project={project} mediaReport={mediaReport} currentSceneId={currentSceneId} onSceneChange={onSceneChange} onUpdateLine={onUpdateLine} onUpdateMixSettings={onUpdateMixSettings} onExportScene={onExportScene} onExportEpisode={() => onExportEpisode({})} exportLocked={exportLocked} onOneClick={onOneClick} oneClickBusy={oneClickBusy} onOpenOneClickTask={openOneClickTask} onGenerateMissing={onGenerateMissing} generating={generating} exporting={exporting} onToast={onToast} /> : null}{tab === 'tasks' ? <TaskHistory projectId={project.id} voiceContext={voiceContext} refreshToken={taskRefreshToken} highlightId={highlightTaskId} onToast={onToast} /> : null}{tab === 'dictionary' ? <PronunciationDictionary entries={project.state.pronunciationDictionary || []} onChange={onUpdateDictionary} /> : null}</main>;
 }

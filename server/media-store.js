@@ -3,7 +3,7 @@ import { mkdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaultFadeInMs, defaultFadeOutMs, defaultGainDb, defaultLoop, distanceFilters, normalizeDistance, parseLegacyStartMs, resolveGapAfterMs, sfxCursorAdvanceMs } from '../shared/mix-defaults.mjs';
+import { defaultFadeInMs, defaultFadeOutMs, defaultGainDb, defaultLoop, distanceFilters, nextDialogueCursorMs, normalizeDistance, parseLegacyStartMs, resolveGapAfterMs, resolvePanRange, resolveSceneCrossfadeMs, sfxCursorAdvanceMs } from '../shared/mix-defaults.mjs';
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 // Overridable so tests can point the database and media tree at a scratch
@@ -292,17 +292,28 @@ export async function resolveSceneTimeline(scene) {
     const requestedDuration = mix.durationMs !== '' && mix.durationMs !== null && mix.durationMs !== undefined ? clamp(Number(mix.durationMs) / 1000, 0.05, 21_600, 0) : 0;
     const loop = !isDialogue && (mix.loop ?? defaultLoop(line.type));
     const duration = requestedDuration || trimmedSourceDuration;
-    const gapAfter = isDialogue ? clamp(optionalNumber(resolveGapAfterMs({ ...line, mix })) / 1000, 0, 10, 0.32) : 0;
+    const gapAfterMs = isDialogue ? resolveGapAfterMs({ ...line, mix }) : 0;
+    const { pan, panEnd, moving: panMoving } = resolvePanRange(mix);
     tracks.push({
       lineId: line.id, type: line.type, source, sourceDuration, trimmedSourceDuration, trimStart, trimEnd: trimEndSetting, start, duration, loop,
       distance: isDialogue ? normalizeDistance(line.distance) : null,
       gainDb: clamp(optionalNumber(mix.gainDb), -60, 12, defaultGainDb(line.type)),
       fadeIn: clamp(optionalNumber(mix.fadeInMs) / 1000, 0, 30, defaultFadeInMs(line.type) / 1000),
       fadeOut: clamp(optionalNumber(mix.fadeOutMs) / 1000, 0, 30, defaultFadeOutMs(line.type) / 1000),
-      pan: clamp(optionalNumber(mix.pan), -1, 1, 0),
+      pan,
+      panEnd,
+      panMoving,
     });
-    if (isDialogue) dialogueCursor = Math.max(dialogueCursor, start + duration + gapAfter);
-    else if (autoAnchorSfx) dialogueCursor = Math.max(dialogueCursor, start + sfxCursorAdvanceMs(duration * 1000) / 1000);
+    if (isDialogue) {
+      dialogueCursor = nextDialogueCursorMs({
+        startMs: start * 1000,
+        durationMs: duration * 1000,
+        gapAfterMs,
+        prevCursorMs: dialogueCursor * 1000,
+      }) / 1000;
+    } else if (autoAnchorSfx) {
+      dialogueCursor = Math.max(dialogueCursor, start + sfxCursorAdvanceMs(duration * 1000) / 1000);
+    }
   }
   if (!tracks.some((track) => track.type === 'dialogue')) throw new Error(`场景「${scene.title}」没有可用对白音频`);
   let totalDuration = Math.max(dialogueCursor, ...tracks.map((track) => track.start + track.duration));
@@ -340,9 +351,23 @@ export function buildRenderFilterGraph(resolved, { targetLufs = -16, normalize =
       const spatial = distanceFilters(track.distance);
       if (spatial.length) chain.push(...spatial);
     }
-    if (track.pan !== 0) chain.push(`stereotools=balance_out=${track.pan.toFixed(3)}`);
-    chain.push(`adelay=${Math.round(track.start * 1000)}:all=1`);
-    filters.push(`${chain.join(',')}${label}`);
+    const delayFilter = `adelay=${Math.round(track.start * 1000)}:all=1`;
+    if (track.panMoving && track.duration > 0.05) {
+      // 动态声像移动：按 512 采样帧（~10.6ms）实时扫掠左右声道平衡，保持居中 0 dB、零削波。
+      const p0 = track.pan.toFixed(3);
+      const dp = (track.panEnd - track.pan).toFixed(3);
+      const dur = Math.max(0.05, track.duration).toFixed(3);
+      const pExpr = `(${p0}+(${dp})*min(1,if(isnan(t),0,t)/${dur}))`;
+      chain.push('asetnsamples=n=512:p=0', 'asetpts=PTS-STARTPTS', 'channelsplit=channel_layout=stereo');
+      filters.push(`${chain.join(',')}[pl${index}][pr${index}]`);
+      filters.push(`[pl${index}]volume='max(0,min(1,1-${pExpr}))':eval=frame[plv${index}]`);
+      filters.push(`[pr${index}]volume='max(0,min(1,1+${pExpr}))':eval=frame[prv${index}]`);
+      filters.push(`[plv${index}][prv${index}]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR,${delayFilter}${label}`);
+    } else {
+      if (track.pan !== 0) chain.push(`stereotools=balance_out=${track.pan.toFixed(3)}`);
+      chain.push(delayFilter);
+      filters.push(`${chain.join(',')}${label}`);
+    }
     if (track.type === 'dialogue') dialogueLabels.push(label);
     else if (track.type === 'sfx') sfxLabels.push(label);
     else bedLabels.push(label);
@@ -458,13 +483,16 @@ function selectScopedScenes(project, { episodeId = '', sceneIds = null } = {}) {
   return { scenes: allScenes, episode: null, scope: 'full' };
 }
 
-export async function exportProjectTimeline({ project, targetLufs = -16, episodeId = '', sceneIds = null, onProgress, shouldCancel }) {
+export async function exportProjectTimeline({ project, targetLufs = -16, episodeId = '', sceneIds = null, crossfadeMs = null, onProgress, shouldCancel }) {
   await ensureRuntime();
   const { scenes: scopedScenes, episode, scope } = selectScopedScenes(project, { episodeId, sceneIds });
   const renderedScenes = [];
   const eligible = scopedScenes.filter((scene) => scene.lines?.some((line) => line.type === 'dialogue' && line.audioUrl));
   if (!eligible.length) throw new Error(episode ? `分集「${episode.title}」还没有可导出的对白音频` : '整部作品没有可导出的对白音频');
   assertDialogueFilesPresent(eligible);
+  const projectCrossfadeMs = crossfadeMs !== null && crossfadeMs !== undefined
+    ? Number(crossfadeMs)
+    : Number(project?.state?.mixSettings?.sceneCrossfadeMs || 0);
   const runTag = episode ? `ep-${safeId(episode.id)}` : 'episode';
   const manifest = path.join(EXPORT_DIR, `${safeId(project.id)}-${runTag}-concat.txt`);
   try {
@@ -476,7 +504,8 @@ export async function exportProjectTimeline({ project, targetLufs = -16, episode
       const rendered = await renderTimeline(scene, output, { normalize: false, tailPadMs: EPISODE_TAIL_PAD_MS });
       renderedScenes.push({ scene, output, rendered });
     }
-    await writeFile(manifest, renderedScenes.map(({ output }) => `file '${output.replaceAll("'", "'\\''")}'`).join('\n'));
+    const { scenes, segments, durationMs, transitions } = episodeLayout(renderedScenes.map(({ scene, rendered }) => ({ scene, rendered })), { projectCrossfadeMs });
+    const hasCrossfade = renderedScenes.length > 1 && transitions.some((ms) => ms > 0);
     onProgress?.({ current: eligible.length, total: eligible.length, progress: 88, message: episode ? `正在统一「${episode.title}」响度与峰值` : '正在统一整集响度与峰值' });
     const safeName = String(project.name || '未命名作品').replace(/[\\/:*?"<>|]/g, '-');
     const safeEpTitle = episode ? String(episode.title || `第${episode.number || 1}集`).replace(/[\\/:*?"<>|]/g, '-').slice(0, 60) : '';
@@ -486,9 +515,28 @@ export async function exportProjectTimeline({ project, targetLufs = -16, episode
         ? `${safeId(project.id)}-subset-${safeName}.mp3`
         : `${safeId(project.id)}-${safeName}-整集.mp3`;
     const output = path.join(EXPORT_DIR, filename);
-    await run('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', manifest, '-af', `loudnorm=I=${targetLufs}:TP=-1:LRA=11,alimiter=limit=0.95`, '-ar', '48000', '-ac', '2', '-codec:a', 'libmp3lame', '-b:a', '192k', output]);
-    const durationMs = renderedScenes.reduce((sum, item) => sum + item.rendered.durationMs, 0);
-    const { scenes, segments } = episodeLayout(renderedScenes.map(({ scene, rendered }) => ({ scene, rendered })));
+    const masterAf = `loudnorm=I=${targetLufs}:TP=-1:LRA=11,alimiter=limit=0.95`;
+    if (hasCrossfade) {
+      // 场景转场交叉淡化：对有 crossfade 的相邻场景用等功率正弦 acrossfade，0ms 边界用 concat 无缝拼接。
+      const inputs = renderedScenes.flatMap(({ output: wav }) => ['-i', wav]);
+      const filters = [];
+      let prevLabel = '[0:a]';
+      for (let i = 1; i < renderedScenes.length; i += 1) {
+        const nextLabel = `[cf${i}]`;
+        const fadeMs = transitions[i] || 0;
+        if (fadeMs > 0) {
+          filters.push(`${prevLabel}[${i}:a]acrossfade=d=${(fadeMs / 1000).toFixed(3)}:c1=qsin:c2=qsin${nextLabel}`);
+        } else {
+          filters.push(`${prevLabel}[${i}:a]concat=n=2:v=0:a=1${nextLabel}`);
+        }
+        prevLabel = nextLabel;
+      }
+      filters.push(`${prevLabel}${masterAf}[out]`);
+      await run('ffmpeg', ['-y', ...inputs, '-filter_complex', filters.join(';'), '-map', '[out]', '-ar', '48000', '-ac', '2', '-codec:a', 'libmp3lame', '-b:a', '192k', output]);
+    } else {
+      await writeFile(manifest, renderedScenes.map(({ output: wav }) => `file '${wav.replaceAll("'", "'\\''")}'`).join('\n'));
+      await run('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', manifest, '-af', masterAf, '-ar', '48000', '-ac', '2', '-codec:a', 'libmp3lame', '-b:a', '192k', output]);
+    }
     const loudness = await measureLoudness(output);
     const sizeBytes = await stat(output).then((info) => info.size).catch(() => 0);
     return {
@@ -516,19 +564,33 @@ export async function exportProjectTimeline({ project, targetLufs = -16, episode
 
 const EPISODE_TAIL_PAD_MS = 900;
 
-// Scenes are concatenated back to back; each rendered scene already carries
-// its tail pad in durationMs, so scene N starts at the sum of 0..N-1.
-function episodeLayout(items) {
+// Scenes are concatenated back to back (or overlapped by crossfadeMs when
+// configured); each rendered scene already carries its tail pad in durationMs.
+function episodeLayout(items, { projectCrossfadeMs = 0 } = {}) {
   let cursor = 0;
   const scenes = [];
   const segments = [];
-  for (const { scene, rendered } of items) {
-    const sceneSegments = timelineSegments(rendered, { sceneId: scene.id, offsetMs: cursor });
-    scenes.push({ sceneId: scene.id, title: scene.title || '', startMs: cursor, endMs: cursor + rendered.durationMs, durationMs: rendered.durationMs });
+  const transitions = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const { scene, rendered } = items[i];
+    const fadeMs = i > 0
+      ? resolveSceneCrossfadeMs({
+        prevScene: items[i - 1].scene,
+        nextScene: scene,
+        projectCrossfadeMs,
+        prevDurationMs: items[i - 1].rendered.durationMs,
+        nextDurationMs: rendered.durationMs,
+      })
+      : 0;
+    transitions.push(fadeMs);
+    const startMs = Math.max(0, cursor - fadeMs);
+    const endMs = startMs + rendered.durationMs;
+    const sceneSegments = timelineSegments(rendered, { sceneId: scene.id, offsetMs: startMs });
+    scenes.push({ sceneId: scene.id, title: scene.title || '', startMs, endMs, durationMs: rendered.durationMs, ...(fadeMs > 0 ? { crossfadeInMs: fadeMs } : {}) });
     segments.push(...sceneSegments);
-    cursor += rendered.durationMs;
+    cursor = endMs;
   }
-  return { scenes, segments, durationMs: cursor };
+  return { scenes, segments, durationMs: cursor, transitions };
 }
 
 /**
@@ -539,6 +601,9 @@ function episodeLayout(items) {
  */
 export async function resolveProjectTimeline(project, options = {}) {
   const { scenes: scopedScenes, episode } = selectScopedScenes(project, options);
+  const projectCrossfadeMs = options.crossfadeMs !== undefined && options.crossfadeMs !== null
+    ? Number(options.crossfadeMs)
+    : Number(project?.state?.mixSettings?.sceneCrossfadeMs || 0);
   const items = [];
   const missingLineIds = [];
   const skippedScenes = [];
@@ -550,8 +615,8 @@ export async function resolveProjectTimeline(project, options = {}) {
       missingLineIds.push(...resolved.missing);
     } catch (error) { skippedScenes.push({ sceneId: scene.id, reason: 'TIMELINE_INVALID', message: error.message }); }
   }
-  const layout = episodeLayout(items);
-  return { ...layout, missingLineIds, skippedScenes, ...(episode ? { episodeId: episode.id, episodeTitle: episode.title } : {}) };
+  const { scenes, segments, durationMs } = episodeLayout(items, { projectCrossfadeMs });
+  return { scenes, segments, durationMs, missingLineIds, skippedScenes, ...(episode ? { episodeId: episode.id, episodeTitle: episode.title } : {}) };
 }
 
 export const runtimePaths = { MEDIA_DIR, EXPORT_DIR };

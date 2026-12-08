@@ -31,6 +31,46 @@ const SYNONYM_GROUPS = [
   ['夜', '夜晚', '深夜', '夜里', '午夜', '夜色'],
   ['晨', '清晨', '黎明', '拂晓', '天亮'],
   ['码头', '港口', '渡轮', '船', '汽笛'],
+  // 扩充至 60 条全题材内置素材库对应的中文小说高频同义词组
+  ['竹林', '翠竹', '竹影', '竹叶', '竹海'],
+  ['溪流', '小溪', '山溪', '潺潺', '流水', '河水', '泉水', '涧水', '瀑布'],
+  ['洞穴', '石窟', '山洞', '溶洞', '地牢', '密室', '水滴', '滴水', '滴答'],
+  ['大漠', '沙漠', '荒漠', '戈壁', '风沙', '黄沙', '沙尘'],
+  ['风雪', '暴雪', '大雪', '雪夜', '飞雪', '鹅毛大雪', '严冬', '冰原'],
+  ['客栈', '酒馆', '酒楼', '酒肆', '茶馆', '茶楼', '酒家'],
+  ['寺庙', '古刹', '禅院', '佛堂', '大雄宝殿', '诵经', '道观'],
+  ['虫鸣', '蟋蟀', '秋虫', '蝉鸣', '蛙鸣', '蛙声', '夏夜', '草丛'],
+  ['咖啡馆', '咖啡厅', '西餐厅', '餐厅', '清吧'],
+  ['办公室', '写字楼', '工位', '会议室', '职场'],
+  ['列车', '火车', '高铁', '地铁', '铁轨', '车厢'],
+  ['飞船', '星舰', '舰桥', '太空', '宇宙', '空间站', '机甲', '实验室'],
+  ['摔门', '甩门', '砰地关门', '重重关门', '关门声'],
+  ['拔剑', '出鞘', '拔刀', '抽刀', '剑出鞘', '寒锋', '利剑'],
+  ['刀剑', '交锋', '兵刃', '长剑', '宝剑', '佩剑', '剑鸣', '刀光', '剑气', '格挡', '兵器', '金铁交鸣'],
+  ['箭矢', '羽箭', '弓箭', '射箭', '暗器', '飞镖', '飞刀', '破空'],
+  ['真气', '灵力', '内力', '法术', '仙法', '剑意', '掌风', '拳风', '法阵', '冲击波', '元气'],
+  ['马蹄', '战马', '骏马', '骑马', '铁骑', '策马', '奔腾', '马车'],
+  ['拍桌', '拍案', '一掌拍在桌上', '猛拍', '重击', '砸桌', '拍打'],
+  ['拳脚', '重拳', '打斗', '搏斗', '肉搏', '挥拳', '踹飞', '倒地', '摔倒', '撞击'],
+  ['棋子', '落子', '下棋', '围棋', '棋盘', '对弈', '博弈'],
+  ['钟声', '古钟', '铜钟', '大钟', '撞钟', '丧钟', '晚钟', '晨钟'],
+  ['铃铛', '风铃', '铜铃', '玉佩', '环佩', '叮当', '清脆'],
+  ['落水', '入水', '扑通', '水花', '溅起', '泼水', '跳水'],
+  ['点火', '燃起', '起火', '火球', '烈火', '火焰', '轰然', '爆炸', '爆裂'],
+  ['锁链', '铁链', '铁镣', '脚镣', '手铐', '枷锁', '铁索'],
+  ['手机', '电话', '来电', '铃声', '震动', '响铃', '座机'],
+  ['键盘', '打字', '敲键盘', '电脑', '终端', '按键'],
+  ['汽车', '轿车', '急刹', '刹车', '轮胎', '鸣笛', '喇叭', '撞车'],
+  ['警笛', '警车', '救护车', '消防车', '呜哇'],
+  ['古筝', '琴声', '抚琴', '古琴', '弹琴', '筝鸣', '仙侠', '古风', '山水'],
+  ['笛箫', '笛声', '长笛', '玉笛', '箫声', '长箫', '洞箫', '横笛'],
+  ['琵琶', '急弦', '杀伐', '武侠', '江湖'],
+  ['战鼓', '军鼓', '擂鼓', '鼓声', '沙场', '出征'],
+  ['大提琴', '低音提琴', '权谋', '暗算', '城府'],
+  ['钢琴', '琴键', '独奏', '都市'],
+  ['史诗', '宏大', '壮阔', '交响', '铜管', '决战', '凯旋'],
+  ['推理', '侦探', '破案', '线索', '真相', '钟摆', '滴答声'],
+  ['科幻', '电子', '合成器', '赛博', '星海', '未来'],
 ];
 
 // 时间词只做排序加权，单凭“夜/晨”不足以决定自动绑定（免得“深夜大漠”误绑雨声）。
@@ -75,7 +115,7 @@ function primariesIn(text) {
   return hits;
 }
 
-function scoreAsset(asset, eventPrimaries, usageCount) {
+function scoreAsset(asset, eventPrimaries, usageCount, rawText = '') {
   const tags = new Set(asset.tags || []);
   const name = String(asset.name || '');
   const mood = String(asset.mood || '');
@@ -85,6 +125,17 @@ function scoreAsset(asset, eventPrimaries, usageCount) {
     if (tags.has(primary)) { semanticScore += 4 * count; matched.push(primary); }
     else if (mood.includes(primary)) { semanticScore += 3 * count; matched.push(primary); }
     else if (name.includes(primary)) { semanticScore += 2 * count; matched.push(primary); }
+  }
+  // 专有词字面加权：当素材已命中语义组时，原文直接出现该素材具体标签（如“马蹄/战鼓/古筝/竹林”）
+  // 获得精确度加分，确保专用素材优先于泛化回退素材（如脚步/脉冲），且绝不凭空触发误绑。
+  if (semanticScore > 0 && rawText) {
+    let literalBonus = 0;
+    for (const rawTag of tags) {
+      const tag = String(rawTag || '').trim();
+      if (tag.length < 2 || GENERIC_TAGS.has(tag) || TIME_PRIMARIES.has(tag) || MOOD_PRIMARIES.has(tag)) continue;
+      if (rawText.includes(tag)) literalBonus += 2;
+    }
+    semanticScore += Math.min(6, literalBonus);
   }
   // Sounds already used elsewhere in the project get a small nudge: a
   // consistent sound world reuses its palette.
@@ -137,8 +188,8 @@ function rankCandidates({ line, candidates, usageCounts = {} } = {}) {
   const ranked = [];
   for (const asset of candidates || []) {
     if (!assetTypes(asset).includes(line.type)) continue;
-    const usage = scoreAsset(asset, eventPrimaries, usageCounts[asset.id] || 0);
-    const mood = scoreAsset(asset, moodPrimaries, 0);
+    const usage = scoreAsset(asset, eventPrimaries, usageCounts[asset.id] || 0, line.text);
+    const mood = scoreAsset(asset, moodPrimaries, 0, line.mood || '');
     const synonymMatched = [...new Set([...usage.matched, ...mood.matched])];
     const direct = scoreProjectAssetDirect(asset, line.text, synonymMatched);
     const semanticScore = usage.semanticScore + mood.semanticScore + direct.score;

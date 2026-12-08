@@ -982,4 +982,27 @@ button.issue-copy { padding: 0; border: 0; background: transparent; font: inheri
 .reanalyze-scope-tabs label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .reanalyze-scope-tabs input { margin: 0; accent-color: var(--color-accent); }
 
+/* v0.3.0 · 路线 3（空间声像 / 抢白叠音 / 场景交叉淡化 / SFX 测试连接） */
+.sfx-inline-fields { display: grid; grid-template-columns: 1fr 110px; gap: 10px; }
+.sfx-test-preview { margin-top: 8px; }
+.sfx-test-preview audio { width: 100%; height: 32px; }
+.event-spatial-box { width: 100%; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--color-line); text-align: left; }
+.spatial-pan-block, .mix-spatial-panel, .mix-gap-panel { display: flex; flex-direction: column; gap: 8px; }
+.mix-spatial-panel, .mix-gap-panel { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--color-line); }
+.spatial-head { display: flex; align-items: center; justify-content: space-between; font-size: 10px; color: var(--color-muted); }
+.spatial-head b { color: var(--color-text-soft); font-weight: 600; }
+.spatial-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.spatial-chip { height: 24px; padding: 0 8px; border: 1px solid var(--color-line-strong); border-radius: 4px; background: var(--color-paper); color: var(--color-text-soft); font-size: 9px; cursor: pointer; }
+.spatial-chip:hover { border-color: var(--color-text-soft); color: var(--color-text); }
+.spatial-chip.is-active { border-color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 16%, transparent); color: var(--color-text); }
+.spatial-chip.is-overlap.is-active { border-color: var(--color-gold); background: color-mix(in srgb, var(--color-gold) 18%, transparent); color: var(--color-text); }
+.spatial-slider { margin: 0; }
+.spatial-motion-field { margin: 0; }
+.mix-field-hint { color: var(--color-dim); font-size: 9px; line-height: 1.4; }
+.crossfade-select { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px; border: 1px solid var(--color-line-strong); border-radius: var(--radius-sm); background: var(--color-paper-2); color: var(--color-muted); font-size: 9px; }
+.crossfade-select span { white-space: nowrap; }
+.crossfade-select select { height: 24px; border: 0; background: transparent; color: var(--color-text); font-size: 10px; outline: none; cursor: pointer; }
+.timeline-track.is-overlapping .track-lane i { border-color: var(--color-gold); }
+
+
 

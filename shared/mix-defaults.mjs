@@ -11,6 +11,16 @@ export const BASE_GAP_AFTER_MS = 320;
 export const SLOW_PACE_THRESHOLD = 90;
 export const SLOW_GAP_STEP_MS = 15;
 export const SLOW_GAP_MAX_EXTRA_MS = 240;
+// 抢白叠音（负句后停顿）：允许后一句对白提前切入（最长提前 2000ms），模拟自然打断/争执交叠。
+export const MIN_GAP_AFTER_MS = -2000;
+export const MAX_GAP_AFTER_MS = 10_000;
+
+export const GAP_PRESETS = [
+  { label: '抢白叠音', ms: -500, hint: '提前 0.5 秒切入打断' },
+  { label: '紧接', ms: 0, hint: '零停顿衔接' },
+  { label: '自然', ms: 320, hint: '默认气口' },
+  { label: '留白', ms: 850, hint: '戏剧停顿' },
+];
 
 export function defaultGapAfterMs(line) {
   if (line?.audioEngine !== 'breeze') return BASE_GAP_AFTER_MS;
@@ -22,6 +32,22 @@ export function defaultGapAfterMs(line) {
 export function resolveGapAfterMs(line) {
   const explicit = line?.mix?.gapAfterMs;
   return explicit === undefined || explicit === null || explicit === '' ? defaultGapAfterMs(line) : explicit;
+}
+
+export function clampGapAfterMs(value, fallback = BASE_GAP_AFTER_MS) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(MIN_GAP_AFTER_MS, Math.min(MAX_GAP_AFTER_MS, num));
+}
+
+// 计算本句对白之后下一句对白的自动入点（ms），服务端 resolveSceneTimeline 与前端 timelinePreview 共用：
+// - gapAfterMs >= 0：与旧行为完全一致（Math.max(prevCursorMs, startMs + durationMs + gap)）；
+// - gapAfterMs < 0（抢白叠音）：下一句提前切入，但至少保证本句先播出 80ms（或 20% 时长），避免完全倒流。
+export function nextDialogueCursorMs({ startMs, durationMs, gapAfterMs, prevCursorMs = 0 }) {
+  const gap = clampGapAfterMs(gapAfterMs, BASE_GAP_AFTER_MS);
+  if (gap >= 0) return Math.max(prevCursorMs, startMs + durationMs + gap);
+  const minLead = Math.min(durationMs, Math.max(80, Math.round(durationMs * 0.2)));
+  return Math.max(startMs + minLead, startMs + durationMs + gap);
 }
 
 // 动作音效（sfx）默认跟随脚本位置：未手动设 mix.startMs 且无旧版 line.time 时，
@@ -104,4 +130,65 @@ export function normalizeDistance(value) {
 
 export function distanceFilters(value) {
   return [...DISTANCE_PRESETS[normalizeDistance(value)].filters];
+}
+
+// 立体声声像定位与移动预设（-1 极左，0 居中，+1 极右）。
+export const PAN_PRESETS = [
+  { label: '极左', value: -0.8 },
+  { label: '左偏', value: -0.4 },
+  { label: '居中', value: 0 },
+  { label: '右偏', value: 0.4 },
+  { label: '极右', value: 0.8 },
+];
+
+export const PAN_MOTION_PRESETS = [
+  { id: 'static', label: '固定站位' },
+  { id: 'left-to-right', label: '从左移到右', pan: -0.8, panEnd: 0.8 },
+  { id: 'right-to-left', label: '从右移到左', pan: 0.8, panEnd: -0.8 },
+  { id: 'left-to-center', label: '从左走近居中', pan: -0.75, panEnd: 0 },
+  { id: 'right-to-center', label: '从右走近居中', pan: 0.75, panEnd: 0 },
+];
+
+export function clampPan(value, fallback = 0) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(-1, Math.min(1, Math.round(num * 1000) / 1000));
+}
+
+export function resolvePanRange(mix = {}) {
+  const pan = clampPan(mix?.pan, 0);
+  const rawEnd = mix?.panEnd;
+  const hasEnd = rawEnd !== '' && rawEnd !== null && rawEnd !== undefined && Number.isFinite(Number(rawEnd));
+  const panEnd = hasEnd ? clampPan(rawEnd, pan) : pan;
+  return { pan, panEnd, moving: Math.abs(panEnd - pan) >= 0.05 };
+}
+
+export function panLabel(pan, panEnd = pan) {
+  const start = clampPan(pan, 0);
+  const end = clampPan(panEnd, start);
+  const spot = (v) => (v <= -0.6 ? '极左' : v <= -0.15 ? '左偏' : v >= 0.6 ? '极右' : v >= 0.15 ? '右偏' : '居中');
+  if (Math.abs(end - start) >= 0.05) return `${spot(start)} → ${spot(end)}`;
+  return spot(start);
+}
+
+// 场景转场交叉淡化（默认 0ms 保持硬切，兼容已有时间轴与单测；开启后在相邻场景间使用等功率正弦交叉淡化）。
+export const MAX_SCENE_CROSSFADE_MS = 4000;
+export const SCENE_CROSSFADE_OPTIONS = [
+  { label: '硬切（默认）', ms: 0 },
+  { label: '柔和转场 · 0.6 秒', ms: 600 },
+  { label: '电影叠化 · 1.2 秒', ms: 1200 },
+  { label: '长过渡 · 2.0 秒', ms: 2000 },
+];
+
+export function resolveSceneCrossfadeMs({ prevScene, nextScene, projectCrossfadeMs = 0, prevDurationMs = 0, nextDurationMs = 0 }) {
+  // 场景级显式设置（nextScene.transition?.crossfadeMs 或 prevScene.transitionOutMs）优先于作品全局默认。
+  const explicit = nextScene?.transition?.crossfadeMs;
+  const requested = explicit !== undefined && explicit !== null && explicit !== ''
+    ? Number(explicit)
+    : Number(projectCrossfadeMs);
+  if (!Number.isFinite(requested) || requested <= 0) return 0;
+  const clamped = Math.min(MAX_SCENE_CROSSFADE_MS, Math.round(requested));
+  const maxSafe = Math.floor(Math.min(prevDurationMs, nextDurationMs) * 0.4);
+  if (!Number.isFinite(maxSafe) || maxSafe < 50) return 0;
+  return Math.min(clamped, maxSafe);
 }

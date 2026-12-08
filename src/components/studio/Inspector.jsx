@@ -3,7 +3,101 @@ import { useEffect, useState } from 'react';
 import { DRIFT_RISK_HINT, emotionDriftRisk } from '../../lib/directable';
 import { intensityOf, showsNoEmotion, zeroIntensityHint, NO_SUBTEXT_NOTE } from '../../lib/intensity.js';
 import { DirectableBadge } from '../DirectableBadge';
-import { DISTANCE_OPTIONS, DISTANCE_PRESETS, normalizeDistance } from '../../../shared/mix-defaults.mjs';
+import {
+  DISTANCE_OPTIONS,
+  DISTANCE_PRESETS,
+  GAP_PRESETS,
+  MAX_GAP_AFTER_MS,
+  MIN_GAP_AFTER_MS,
+  PAN_MOTION_PRESETS,
+  PAN_PRESETS,
+  clampGapAfterMs,
+  clampPan,
+  normalizeDistance,
+  panLabel,
+  resolveGapAfterMs,
+  resolvePanRange,
+} from '../../../shared/mix-defaults.mjs';
+
+function formatPanMeter(value) {
+  const num = clampPan(value, 0);
+  if (Math.abs(num) < 0.03) return '居中';
+  const pct = Math.round(Math.abs(num) * 100);
+  return num < 0 ? `左 ${pct}%` : `右 ${pct}%`;
+}
+
+function matchPanMotion(pan, panEnd, moving) {
+  if (!moving) return 'static';
+  const preset = PAN_MOTION_PRESETS.find((item) => item.id !== 'static'
+    && Math.abs(item.pan - pan) < 0.08
+    && Math.abs(item.panEnd - panEnd) < 0.08);
+  return preset ? preset.id : 'custom';
+}
+
+function SpatialPanControl({ line, onUpdate, compact = false }) {
+  const { pan, panEnd, moving } = resolvePanRange(line?.mix || {});
+  const motionId = matchPanMotion(pan, panEnd, moving);
+  const updateMix = (patch) => onUpdate({ mix: { ...(line?.mix || {}), ...patch } });
+  const applyMotion = (id) => {
+    if (id === 'static') { updateMix({ panEnd: '' }); return; }
+    const preset = PAN_MOTION_PRESETS.find((item) => item.id === id);
+    if (preset) updateMix({ pan: preset.pan, panEnd: preset.panEnd });
+  };
+  return (
+    <div className={`spatial-pan-block ${compact ? 'is-compact' : ''}`}>
+      <div className="spatial-head">
+        <span>立体声声像</span>
+        <b>{panLabel(pan, panEnd)}</b>
+      </div>
+      <div className="spatial-chips" role="group" aria-label="声像定位预设">
+        {PAN_PRESETS.map((preset) => {
+          const active = !moving && Math.abs(pan - preset.value) < 0.06;
+          return (
+            <button
+              key={preset.label}
+              type="button"
+              className={`spatial-chip ${active ? 'is-active' : ''}`}
+              onClick={() => updateMix({ pan: preset.value, panEnd: '' })}
+            >
+              {preset.label}
+            </button>
+          );
+        })}
+      </div>
+      <label className="range-field spatial-slider">
+        <span><b>{moving ? '起点声像' : '声像微调'}</b><output>{formatPanMeter(pan)}</output></span>
+        <input
+          type="range"
+          min="-1"
+          max="1"
+          step="0.05"
+          value={pan}
+          onChange={(event) => updateMix({ pan: clampPan(event.target.value, 0) })}
+        />
+      </label>
+      <label className="setting-field spatial-motion-field">
+        <span>动态移动轨迹</span>
+        <select value={motionId} onChange={(event) => applyMotion(event.target.value)}>
+          {PAN_MOTION_PRESETS.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
+          {motionId === 'custom' ? <option value="custom">自定义轨迹（{panLabel(pan, panEnd)}）</option> : null}
+        </select>
+      </label>
+      {moving ? (
+        <label className="range-field spatial-slider">
+          <span><b>终点声像</b><output>{formatPanMeter(panEnd)}</output></span>
+          <input
+            type="range"
+            min="-1"
+            max="1"
+            step="0.05"
+            value={panEnd}
+            onChange={(event) => updateMix({ panEnd: clampPan(event.target.value, pan) })}
+          />
+        </label>
+      ) : null}
+    </div>
+  );
+}
 
 const emotions = ['警惕', '怀疑', '克制', '疲惫', '愤怒', '悲伤'];
 
@@ -40,7 +134,24 @@ export function Inspector({ line, characters = [], voiceMap = {}, provider, conf
     return (
       <aside className="inspector">
         <div className="inspector-title"><strong>声音事件</strong></div>
-        <div className="event-inspector-empty"><CircleDot size={28} /><h3>{line?.label || '选择一个事件'}</h3>{line ? <><div className="similarity-row"><span>当前绑定</span><b>{line.assetName ? `${line.assetName}${line.assetAuto ? '（自动匹配）' : ''}` : '未绑定素材'}</b></div><div className="event-binding-actions"><button className="button primary-button" type="button" onClick={() => onAcquireSound(line)}><Sparkles size={14} />{line.assetUrl ? '更换素材' : '获取素材'}</button>{line.assetUrl ? <button className="button secondary-button" type="button" onClick={() => onUnbindSound(line)}>解除绑定</button> : null}</div><p className="picker-note">按事件描述推荐内置素材、AI 生成，或从本地导入。解除绑定不会删除素材库中的音频。</p><textarea className="intent-editor" rows="6" value={line.text || ''} aria-label="事件描述" onChange={(event) => onUpdate({ text: event.target.value })} /></> : <p>选择对白或声音事件，在这里调整生成参数。</p>}</div>
+        <div className="event-inspector-empty">
+          <CircleDot size={28} />
+          <h3>{line?.label || '选择一个事件'}</h3>
+          {line ? (
+            <>
+              <div className="similarity-row"><span>当前绑定</span><b>{line.assetName ? `${line.assetName}${line.assetAuto ? '（自动匹配）' : ''}` : '未绑定素材'}</b></div>
+              <div className="event-binding-actions">
+                <button className="button primary-button" type="button" onClick={() => onAcquireSound(line)}><Sparkles size={14} />{line.assetUrl ? '更换素材' : '获取素材'}</button>
+                {line.assetUrl ? <button className="button secondary-button" type="button" onClick={() => onUnbindSound(line)}>解除绑定</button> : null}
+              </div>
+              <p className="picker-note">按事件描述推荐内置素材、AI 生成，或从本地导入。解除绑定不会删除素材库中的音频。</p>
+              <textarea className="intent-editor" rows="5" value={line.text || ''} aria-label="事件描述" onChange={(event) => onUpdate({ text: event.target.value })} />
+              <div className="event-spatial-box">
+                <SpatialPanControl line={line} onUpdate={onUpdate} compact />
+              </div>
+            </>
+          ) : <p>选择对白或声音事件，在这里调整生成参数。</p>}
+        </div>
       </aside>
     );
   }
@@ -147,14 +258,58 @@ export function Inspector({ line, characters = [], voiceMap = {}, provider, conf
       ) : null}
       {tab === 'space' ? (() => {
         const currentDistance = normalizeDistance(line.distance);
+        const currentGapMs = clampGapAfterMs(resolveGapAfterMs(line));
+        const updateMix = (patch) => onUpdate({ mix: { ...(line.mix || {}), ...patch } });
+        const gapSummary = currentGapMs < 0
+          ? `抢白提前 ${Math.abs(currentGapMs / 1000).toFixed(2)} 秒`
+          : currentGapMs === 0
+            ? '零停顿紧接'
+            : `停顿 ${(currentGapMs / 1000).toFixed(2)} 秒`;
         return (
-          <section className="inspector-section inspector-stack">
-            <div className="section-caption">声场位置</div>
-            <div className="parameter-row"><MapPin size={15} /><span>说话距离</span><b>{currentDistance}</b></div>
-            <label className="setting-field"><span>声场距离预设</span><select value={currentDistance} onChange={(event) => onUpdate({ distance: event.target.value })}>{DISTANCE_OPTIONS.map((option) => <option key={option} value={option}>{option}</option>)}</select></label>
-            <div className="parameter-row"><Volume2 size={15} /><span>混音处理</span><b>{DISTANCE_PRESETS[currentDistance].summary}</b></div>
-            <p className="picker-note">混音预听与导出时自动做声场处理，调整距离无需重新生成语音。</p>
-          </section>
+          <>
+            <section className="inspector-section inspector-stack">
+              <div className="section-caption">声场距离</div>
+              <div className="parameter-row"><MapPin size={15} /><span>说话距离</span><b>{currentDistance}</b></div>
+              <label className="setting-field"><span>声场距离预设</span><select value={currentDistance} onChange={(event) => onUpdate({ distance: event.target.value })}>{DISTANCE_OPTIONS.map((option) => <option key={option} value={option}>{option}</option>)}</select></label>
+              <div className="parameter-row"><Volume2 size={15} /><span>混音处理</span><b>{DISTANCE_PRESETS[currentDistance].summary}</b></div>
+            </section>
+            <section className="inspector-section inspector-stack">
+              <div className="section-caption">立体声声像与移动</div>
+              <SpatialPanControl line={line} onUpdate={onUpdate} />
+            </section>
+            <section className="inspector-section inspector-stack">
+              <div className="section-caption">句后节奏与抢白叠音</div>
+              <div className="spatial-head"><span>衔接方式</span><b>{gapSummary}</b></div>
+              <div className="spatial-chips" role="group" aria-label="句后节奏预设">
+                {GAP_PRESETS.map((preset) => {
+                  const active = Math.abs(currentGapMs - preset.ms) <= 15;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      title={preset.hint}
+                      className={`spatial-chip ${active ? 'is-active' : ''} ${preset.ms < 0 ? 'is-overlap' : ''}`}
+                      onClick={() => updateMix({ gapAfterMs: preset.ms })}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <label className="setting-field">
+                <span>句后停顿（秒，负值为抢白叠音）</span>
+                <input
+                  type="number"
+                  min={MIN_GAP_AFTER_MS / 1000}
+                  max={MAX_GAP_AFTER_MS / 1000}
+                  step="0.05"
+                  value={currentGapMs / 1000}
+                  onChange={(event) => updateMix({ gapAfterMs: clampGapAfterMs(Math.round((Number(event.target.value) || 0) * 1000)) })}
+                />
+              </label>
+              <p className="picker-note">混音预听与导出时自动做声场、声像与叠音处理，调整无需重新生成语音。</p>
+            </section>
+          </>
         );
       })() : null}
     </aside>

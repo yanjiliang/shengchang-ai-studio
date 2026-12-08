@@ -7,7 +7,7 @@ import { buildGenerationRequests, normalizeEmotionOff } from '../shared/generati
 import { publicConfig, readConfig, writeConfig } from './config-store.js';
 import { TTS_SLOT_FIELDS, applyTtsUpdate } from './tts-providers.js';
 import { archiveProject, createProject, deleteProjectPermanently, getProject, isVoiceFileReferenced, listPersistentTasks, listProjects, recordProjectExport, updateProject } from './database.js';
-import { designVoice, validateProviderConfig, validateSoundConfig } from './model-adapters.js';
+import { designVoice, testSoundConnection, validateProviderConfig, validateSoundConfig } from './model-adapters.js';
 import { assertDialogueFilesPresent, ensureRuntime, exportSceneTimeline, extractPeaks, inspectProjectMedia, probeDuration, probeFfmpeg, renderScenePreview, runtimePaths, saveUploadedAsset } from './media-store.js';
 import { taskWithQueuePosition, cancelTask, enqueueGeneration, enqueueNovelAnalysis, enqueueOneClick, enqueueProjectExport, enqueueSoundGeneration, estimateBillableCharacters, estimateGeneration, getTask, kickTaskQueue, retryTask } from './task-manager.js';
 import { seedSampleProject } from './sample-project.js';
@@ -134,6 +134,26 @@ app.post('/api/config/test-llm', async (request, response) => {
   }
   try { response.json(await testLlm(config)); }
   catch (error) { response.status(500).json({ ok: false, latencyMs: null, code: 'LLM_UPSTREAM', message: redactLlmSecret(error.message, config.llmApiKey).slice(0, 300), error: '测试连接失败' }); }
+});
+// 音效与音乐服务连通性测试：与 /api/config/test-llm 同口径，本地校验失败 400 SFX_CONFIG_INVALID，上游失败 200 ok:false。
+app.post('/api/config/test-sfx', async (request, response) => {
+  let config;
+  try {
+    const current = await readConfig();
+    const body = request.body || {};
+    const endpoint = body.sfxEndpoint === undefined ? current.sfxEndpoint : body.sfxEndpoint;
+    const sameUrl = sameEndpoint(endpoint, current.sfxEndpoint);
+    const sfxAccessKey = resolveSavedSecret(body, current, { secretField: 'sfxAccessKey', endpointField: 'sfxEndpoint' });
+    const sfxCustomHeaders = String(body.sfxCustomHeaders ?? '').includes('__SAVED_SECRET__')
+      ? mergeRedactedHeaders(body.sfxCustomHeaders, current.sfxCustomHeaders, sameUrl)
+      : (body.sfxCustomHeaders ?? current.sfxCustomHeaders);
+    config = { ...current, ...body, sfxAccessKey, sfxCustomHeaders };
+    validateSoundConfig(config);
+  } catch (error) {
+    return response.status(400).json({ ok: false, latencyMs: null, code: error.code || 'SFX_CONFIG_INVALID', message: error.message, ...(error.field ? { field: error.field } : {}), error: error.message });
+  }
+  try { response.json(await testSoundConnection(config)); }
+  catch (error) { response.status(500).json({ ok: false, latencyMs: null, code: 'SFX_UPSTREAM', message: String(error.message || '测试连接失败').slice(0, 300), error: '测试连接失败' }); }
 });
 app.get('/api/projects', (request, response) => {
   const includeArchived = request.query.includeArchived === '1' || request.query.includeArchived === 'true';

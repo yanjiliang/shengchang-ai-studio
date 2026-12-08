@@ -372,6 +372,14 @@ paths:
         '200':
           description: OK
         '404': { $ref: '#/components/responses/Error' }
+  /api/config/test-sfx:
+    post:
+      operationId: postConfigTestSfx
+      tags: [config]
+      summary: 测试自定义音效生成服务（text-to-SFX）连通性并返回试听音频
+      responses:
+        '200': { description: OK（含 ok、latencyMs、code、message 及可选 previewUrl） }
+        '400': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/restore:
     post:
       operationId: postProjectsRestore

@@ -409,11 +409,102 @@ export function validateSoundConfig(config) {
   const provider = config.sfxProvider || 'demo';
   if (provider === 'demo') return;
   if (provider === 'custom') {
-    if (!config.sfxEndpoint) throw new Error('请填写音效生成接口地址');
-    if (!String(config.sfxCustomBodyTemplate || '').includes('{{prompt}}')) throw new Error('音效请求体模板需包含 {{prompt}}');
+    if (!String(config.sfxEndpoint || '').trim()) throw Object.assign(new Error('请填写音效生成接口地址'), { field: 'sfxEndpoint', code: 'SFX_CONFIG_INVALID' });
+    let parsed;
+    try { parsed = new URL(String(config.sfxEndpoint).trim()); } catch { parsed = null; }
+    if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) {
+      throw Object.assign(new Error('音效生成接口地址需为有效的 http:// 或 https:// 地址'), { field: 'sfxEndpoint', code: 'SFX_CONFIG_INVALID' });
+    }
+    try { parseJsonObject(config.sfxCustomHeaders, '音效生成请求头'); } catch (error) {
+      throw Object.assign(new Error(error.message), { field: 'sfxCustomHeaders', code: 'SFX_CONFIG_INVALID' });
+    }
+    if (!String(config.sfxCustomBodyTemplate || '').includes('{{prompt}}')) {
+      throw Object.assign(new Error('音效请求体模板需包含 {{prompt}}'), { field: 'sfxCustomBodyTemplate', code: 'SFX_CONFIG_INVALID' });
+    }
     return;
   }
-  throw new Error(`不支持的音效生成适配器: ${provider}`);
+  throw Object.assign(new Error(`不支持的音效生成适配器: ${provider}`), { field: 'sfxProvider', code: 'SFX_CONFIG_INVALID' });
+}
+
+function redactSecret(text, secret) {
+  const raw = String(text || '');
+  if (!secret || secret.length < 4) return raw;
+  return raw.replaceAll(secret, '***');
+}
+
+export async function testSoundConnection(config) {
+  validateSoundConfig(config);
+  const provider = config.sfxProvider || 'demo';
+  if (provider === 'demo') {
+    const started = Date.now();
+    const sample = await synthesizeSound({ ...config, sfxProvider: 'demo' }, { prompt: '微风轻拂', durationMs: 1500, type: 'sfx' });
+    const previewUrl = `data:${sample.mime || 'audio/wav'};base64,${sample.buffer.toString('base64')}`;
+    return {
+      ok: true,
+      latencyMs: Date.now() - started,
+      code: null,
+      message: '演示引擎就绪（离线合成示意音）',
+      provider: 'demo',
+      mime: sample.mime || 'audio/wav',
+      bytes: sample.buffer.length,
+      previewUrl,
+    };
+  }
+  const started = Date.now();
+  const configuredTimeout = Number(config.sfxTimeoutMs);
+  const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? Math.min(configuredTimeout, 30_000) : 30_000;
+  const timeout = requestTimeout(timeoutMs);
+  try {
+    const headers = parseJsonObject(config.sfxCustomHeaders, '音效生成请求头');
+    if (config.sfxAccessKey && !Object.values(headers).some((value) => String(value).includes(config.sfxAccessKey))) {
+      headers.Authorization ||= `Bearer ${config.sfxAccessKey}`;
+    }
+    const body = interpolateTemplate(config.sfxCustomBodyTemplate, {
+      prompt: '微风轻拂', durationSec: 2, type: 'sfx', model: config.sfxModel || '',
+    });
+    const response = await fetch(String(config.sfxEndpoint).trim(), {
+      method: 'POST', signal: timeout.signal,
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body,
+    });
+    const latencyMs = Date.now() - started;
+    if (!response.ok) {
+      const detail = redactSecret((await response.text().catch(() => '')).slice(0, 260), config.sfxAccessKey);
+      const code = response.status === 401 || response.status === 403 ? 'SFX_AUTH'
+        : response.status === 404 ? 'SFX_NOT_FOUND' : 'SFX_UPSTREAM';
+      const label = code === 'SFX_AUTH' ? '认证失败，请检查访问凭证或请求头'
+        : code === 'SFX_NOT_FOUND' ? '接口路径不存在（404），请检查接口地址'
+        : `音效服务返回异常（HTTP ${response.status}）`;
+      return { ok: false, latencyMs, code, status: response.status, message: detail ? `${label}：${detail}` : label };
+    }
+    const result = await parseAudioResponse(response, { ...config, responseMode: 'auto', audioFormat: 'mp3' });
+    if (!result?.buffer?.length) {
+      return { ok: false, latencyMs, code: 'SFX_UPSTREAM', message: '接口返回成功，但音频内容为空' };
+    }
+    const previewUrl = result.buffer.length <= 2_000_000
+      ? `data:${result.mime || 'audio/mpeg'};base64,${result.buffer.toString('base64')}` : '';
+    return {
+      ok: true,
+      latencyMs,
+      code: null,
+      message: `连接正常（收到 ${(result.buffer.length / 1024).toFixed(1)} KB 音频）`,
+      mime: result.mime,
+      bytes: result.buffer.length,
+      previewUrl,
+    };
+  } catch (error) {
+    const latencyMs = Date.now() - started;
+    const raw = redactSecret(error?.cause?.message || error?.message || '连接失败', config.sfxAccessKey);
+    const isNetwork = error?.name === 'AbortError' || /fetch failed|ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|network/i.test(raw);
+    return {
+      ok: false,
+      latencyMs,
+      code: isNetwork ? 'SFX_UNREACHABLE' : 'SFX_UPSTREAM',
+      message: error?.name === 'AbortError' ? `连接超时（${Math.round(timeoutMs / 1000)} 秒未响应）` : raw.slice(0, 300),
+    };
+  } finally {
+    timeout.clear();
+  }
 }
 
 function demoSound(request, config) {

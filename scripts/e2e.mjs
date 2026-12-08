@@ -295,7 +295,7 @@ check('seed script did not duplicate the sample', listing2.payload.projects.filt
 
 // 14. builtin CC0 library: registered, served, guarded against deletion
 const builtin = await call('/api/assets/builtin');
-check('builtin library registered', builtin.payload.assets?.length >= 20, `${builtin.payload.assets?.length ?? 0} 条`);
+check('builtin library registered (60 clips)', builtin.payload.assets?.length >= 60, `${builtin.payload.assets?.length ?? 0} 条`);
 const builtinClip = builtin.payload.assets?.[0];
 const builtinMedia = await fetch(`${BASE}${builtinClip?.url || ''}`);
 check('builtin clip served via /media', builtinMedia.ok, `${builtinMedia.status} ${builtinClip?.url}`);
@@ -328,6 +328,12 @@ for (const label of ['fresh', 'cached']) {
   const finished = await waitForTask(created.payload.id);
   check(`${label} sound without requested duration reports actual 12s`, finished.status === 'completed' && finished.result?.durationMs === 12000, finished.error || JSON.stringify(finished.result));
 }
+
+// 16b. SFX connection test endpoint (demo preview + invalid custom validation)
+const sfxDemoTest = await call('/api/config/test-sfx', { method: 'POST', body: JSON.stringify({ sfxProvider: 'demo' }) });
+check('test-sfx demo returns playable preview', sfxDemoTest.status === 200 && sfxDemoTest.payload.ok === true && String(sfxDemoTest.payload.previewUrl || '').startsWith('data:audio/wav;base64,'), JSON.stringify(sfxDemoTest.payload));
+const sfxBadTest = await call('/api/config/test-sfx', { method: 'POST', body: JSON.stringify({ sfxProvider: 'custom', sfxEndpoint: 'not-a-url', sfxCustomBodyTemplate: '{"prompt":"{{prompt}}"}' }) });
+check('test-sfx rejects invalid custom endpoint with 400 SFX_CONFIG_INVALID', sfxBadTest.status === 400 && sfxBadTest.payload.code === 'SFX_CONFIG_INVALID' && sfxBadTest.payload.field === 'sfxEndpoint', JSON.stringify(sfxBadTest.payload));
 
 await call('/api/config', { method: 'PUT', body: JSON.stringify({ sfxProvider: 'custom', sfxEndpoint: `http://127.0.0.1:${fakeLlm.address().port}/invalid-sfx`, sfxCustomBodyTemplate: '{"prompt":"{{prompt}}"}' }) });
 const invalidSound = await call('/api/generate', { method: 'POST', body: JSON.stringify(defaultSoundInput) });

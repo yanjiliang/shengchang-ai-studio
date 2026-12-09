@@ -1,5 +1,5 @@
 import {
-  Archive, ArchiveRestore, BookType, Check, Download, FileAudio, FolderKanban,
+  Archive, ArchiveRestore, BookType, Check, Download, FileAudio, FileText, Film, FolderKanban,
   FolderOpen, FolderPlus, HardDrive, LoaderCircle, Pause, Pencil, Play,
   RefreshCw, Search, ShieldCheck, Trash2,
 } from 'lucide-react';
@@ -103,6 +103,7 @@ export function ProjectsView({
   const [renameTarget, setRenameTarget] = useState(null);
   const [cleanupOpts, setCleanupOpts] = useState({ clearUnreferencedCache: true, clearOrphanMedia: true, clearPreviews: true, clearExports: false });
   const [cleaning, setCleaning] = useState(false);
+  const [previewVideoId, setPreviewVideoId] = useState('');
   const audio = useSingleAudio();
 
   useEffect(() => () => singleAudio.stop(), [tab]);
@@ -356,32 +357,55 @@ export function ProjectsView({
           ) : (
             <div className="export-history-list">
               {visibleExports.map((record) => {
+                const format = (record.format || 'mp3').toLowerCase();
+                const formatLabel = format.toUpperCase();
+                const isVideo = format === 'mp4';
                 const playId = `exp:${record.id}`;
-                const playing = audio.id === playId && audio.playing;
+                const playing = !isVideo && audio.id === playId && audio.playing;
+                const videoOpen = isVideo && previewVideoId === record.id;
                 const busy = busyId === record.id;
                 return (
-                  <article key={record.id} className={`export-history-row ${record.fileExists ? '' : 'is-missing'}`}>
+                  <article key={record.id} className={`export-history-row ${record.fileExists ? '' : 'is-missing'} ${videoOpen ? 'has-video-open' : ''}`}>
                     <div className="export-history-copy">
                       <div className="export-history-head">
                         <span className={`project-badge is-scope-${record.scope}`}>{SCOPE_LABELS[record.scope] || record.scope}</span>
+                        <span className={`format-badge is-fmt-${format}`}>{formatLabel}</span>
                         <strong>{record.title || record.filename}</strong>
                         {record.projectName ? <small>{record.projectName}</small> : null}
                       </div>
                       <p>
                         {record.durationMs ? `${formatDuration(record.durationMs)} · ` : ''}
                         {record.sceneCount ? `${record.sceneCount} 场 · ` : ''}
+                        {record.meta?.chapterCount ? `${record.meta.chapterCount} 章 · ` : ''}
+                        {record.meta?.width && record.meta?.height ? `${record.meta.width}×${record.meta.height} · ` : ''}
                         {Number.isFinite(record.lufs) ? `${record.lufs} LUFS · ` : ''}
                         {formatBytes(record.sizeBytes)} · {formatDate(record.createdAt)}
                         {!record.fileExists ? ' · 磁盘文件已不存在' : ''}
                       </p>
                     </div>
                     <div className="export-history-actions">
-                      <button className={`button ghost-button play-button ${playing ? 'is-playing' : ''}`} type="button" disabled={!record.fileExists} aria-pressed={playing} onClick={() => singleAudio.toggle(playId, record.url)}>
-                        {playing ? <Pause size={13} /> : <Play size={13} />}{playing ? '停止' : '试听'}
-                      </button>
+                      {isVideo ? (
+                        <button className="button ghost-button" type="button" disabled={!record.fileExists} onClick={() => setPreviewVideoId(videoOpen ? '' : record.id)}>
+                          <Film size={13} />{videoOpen ? '收起视频' : '播放视频'}
+                        </button>
+                      ) : (
+                        <button className={`button ghost-button play-button ${playing ? 'is-playing' : ''}`} type="button" disabled={!record.fileExists} aria-pressed={playing} onClick={() => singleAudio.toggle(playId, record.url)}>
+                          {playing ? <Pause size={13} /> : <Play size={13} />}{playing ? '停止' : '试听'}
+                        </button>
+                      )}
                       {record.fileExists ? (
                         <a className="button secondary-button" href={record.url} download={record.filename}>
-                          <Download size={13} />下载 MP3
+                          <Download size={13} />下载 {formatLabel}
+                        </a>
+                      ) : null}
+                      {record.srtUrl ? (
+                        <a className="button ghost-button" href={record.srtUrl} download>
+                          <FileText size={13} />SRT
+                        </a>
+                      ) : null}
+                      {record.lrcUrl ? (
+                        <a className="button ghost-button" href={record.lrcUrl} download>
+                          <FileText size={13} />LRC
                         </a>
                       ) : null}
                       {record.attributionUrl ? (
@@ -393,6 +417,11 @@ export function ProjectsView({
                         <Trash2 size={13} />删除
                       </button>
                     </div>
+                    {videoOpen && record.fileExists ? (
+                      <div className="export-history-video">
+                        <video controls playsInline src={record.url} />
+                      </div>
+                    ) : null}
                   </article>
                 );
               })}

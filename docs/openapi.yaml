@@ -773,11 +773,73 @@ paths:
     post:
       operationId: postProjectsExportEpisode
       tags: [export]
-      summary: 导出整集（异步任务；完成后 task.result 为 ExportResult + scenes / sceneCount / attributionUrl）
+      summary: 导出整集或指定分集（异步任务；完成后 task.result 为 ExportResult + scenes / sceneCount / attributionUrl / srtUrl / lrcUrl）
       description: 有对白的音频文件丢失时任务失败，code 为 AUDIO_FILE_MISSING，details.missingFileLines 列出这些句子；不会少一句悄悄导出。
       parameters: [ { $ref: '#/components/parameters/projectId' } ]
       responses:
         '202': { description: '已入队，返回任务' }
+  /api/projects/{projectId}/subtitles:
+    get:
+      operationId: getProjectsSubtitles
+      tags: [export]
+      summary: 即时导出或预览同步字幕（.srt / .lrc / .vtt）
+      description: '不触发混音渲染，直接按当前时间轴与对白文本生成同步字幕。支持 episodeId / sceneId 范围筛选、includeSpeaker 说话人前缀开关，以及 preview=1 返回 JSON 预览与章节时间戳。'
+      parameters:
+        - { $ref: '#/components/parameters/projectId' }
+        - { name: format, in: query, schema: { type: string, enum: [srt, lrc, vtt], default: srt } }
+        - { name: episodeId, in: query, schema: { type: string } }
+        - { name: sceneId, in: query, schema: { type: string } }
+        - { name: includeSpeaker, in: query, schema: { type: string, enum: ['0', '1'], default: '1' } }
+        - { name: preview, in: query, schema: { type: string, enum: ['0', '1'], default: '0' } }
+      responses:
+        '200': { description: '返回附件字幕文件或预览 JSON' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/cover:
+    post:
+      operationId: postProjectsCover
+      tags: [export]
+      summary: 上传自定义作品封面（PNG / JPEG / WebP，≤ 10MB）
+      description: '用于 M4B 有声书内置封面与 MP4 视频成片封面。上传后保存在本地媒体目录并受磁盘清理保护。'
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: '返回 cover 信息与更新后的项目' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: deleteProjectsCover
+      tags: [export]
+      summary: 移除自定义作品封面（恢复自动生成的主题封面）
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: 'OK' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/export-m4b:
+    post:
+      operationId: postProjectsExportM4b
+      tags: [export]
+      summary: 导出带场景章节标记与内置封面的 M4B 有声书（异步任务）
+      description: '按整集 / 分集 / 单场渲染无损母带并封装为 AAC 192k M4B（ipod 容器），嵌入按场景划分的章节（FFMETADATA1）与封面图（attached_pic），并随片写出 .srt / .lrc / 来源清单。'
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '202': { description: '已入队，返回 export-m4b 任务' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/export-video:
+    post:
+      operationId: postProjectsExportVideo
+      tags: [export]
+      summary: 导出带封面 + 动态音频波形 + 同步字幕的 MP4 视频成片（异步任务）
+      description: '支持 landscape（1280×720 16:9）、portrait（720×1280 9:16）、square（1080×1080 1:1）三种画幅，自动合成封面海报、音频实时波形、硬烧录中文字幕与 mov_text 软字幕轨（H.264 + AAC），适合直发 B站 / 抖音 / 小红书。'
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '202': { description: '已入队，返回 export-video 任务' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/timeline:
     get:
       operationId: getProjectsTimeline
@@ -909,6 +971,13 @@ components:
         - TTS_UNREACHABLE          # 语音连接测试网络不可达
         - TTS_TIMEOUT              # 语音连接测试超时
         - TTS_UPSTREAM             # 语音连接测试其他上游错误
+        - ONE_CLICK_RUNNING        # 409，一键成片运行中
+        - EPISODE_EMPTY            # 400，分集没有场景
+        - SUBTITLE_FORMAT_INVALID  # 400，不支持的字幕格式
+        - COVER_INVALID            # 400/415，封面格式或内容无效
+        - COVER_TOO_LARGE          # 413，封面超过 10MB
+        - VIDEO_ASPECT_INVALID     # 400，不支持的视频画幅
+        - EXPORT_NO_AUDIO          # 400，范围内没有可导出的对白音频
         - BREEZE_UNREACHABLE       # 503；也是生成 / 一键成片 / 单句试听任务整体停止时的 result.code（预检连不上，或运行中重试 2 次仍连不上）
         - BREEZE_TIMEOUT           # 504
         - BREEZE_UPSTREAM          # 上游 4xx → 422，5xx → 502
@@ -1116,7 +1185,7 @@ components:
       type: object
       properties:
         id: { type: string }
-        kind: { type: string, enum: [analyze-novel, direction-lab, one-click, export-project, voice-design, line-take, sound-generate] }
+        kind: { type: string, enum: [analyze-novel, direction-lab, one-click, export-project, export-m4b, export-video, voice-design, line-take, sound-generate] }
         projectId: { type: string }
         sceneId: { type: string }
         status:
@@ -1215,6 +1284,10 @@ components:
       properties:
         url: { type: string, example: /media/exports/p1-整集.mp3 }
         name: { type: string }
+        format: { type: string, enum: [mp3, m4b, mp4] }
+        srtUrl: { type: string, description: '随片生成的同步 SRT 字幕地址' }
+        lrcUrl: { type: string, description: '随片生成的同步 LRC 歌词地址' }
+        attributionUrl: { type: string, description: '声音素材来源清单地址' }
         durationMs: { type: integer }
         trackCount: { type: integer }
         missingLineIds: { type: array, items: { type: string } }

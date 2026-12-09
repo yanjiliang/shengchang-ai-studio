@@ -347,6 +347,48 @@ check('test-asr rejects invalid openai-whisper endpoint with 400 ASR_CONFIG_INVA
 const transcribeBadForm = await call(`/api/projects/${sampleProject.id}/roles/${sampleDetail.state.characters[0].id}/voice-reference/transcribe`, { method: 'POST', body: JSON.stringify({}) });
 check('voice-reference/transcribe rejects non-multipart with 400 REFERENCE_BAD_FORM', transcribeBadForm.status === 400 && transcribeBadForm.payload.code === 'REFERENCE_BAD_FORM', JSON.stringify(transcribeBadForm.payload));
 
+// 16d. Track 5: sidecar SRT/LRC, instant subtitle download/preview, cover upload/delete, M4B chapters & MP4 video export
+check('one-click export generated sidecar SRT & LRC subtitles', Boolean(oneClickTask.result?.srtUrl) && Boolean(oneClickTask.result?.lrcUrl), JSON.stringify({ srtUrl: oneClickTask.result?.srtUrl, lrcUrl: oneClickTask.result?.lrcUrl }));
+if (oneClickTask.result?.srtUrl) {
+  const srtResp = await fetch(`${BASE}${oneClickTask.result.srtUrl}`);
+  const srtBody = await srtResp.text();
+  check('sidecar SRT file served and contains dialogue cue', srtResp.ok && srtBody.includes('-->') && srtBody.includes('我到了'), srtBody.slice(0, 120));
+}
+const subPreview = await call(`/api/projects/${projectId}/subtitles?format=srt&preview=1`);
+check('instant subtitle preview returns cues & chapters', subPreview.status === 200 && subPreview.payload.cueCount >= 1 && subPreview.payload.chapterCount >= 1 && subPreview.payload.content.includes('-->'), JSON.stringify({ cueCount: subPreview.payload.cueCount, chapterCount: subPreview.payload.chapterCount }));
+const lrcResp = await fetch(`${BASE}/api/projects/${projectId}/subtitles?format=lrc`);
+const lrcText = await lrcResp.text();
+check('instant LRC download works', lrcResp.ok && lrcText.includes('[by:声场') && /\[\d\d:\d\d\.\d\d\]/.test(lrcText), lrcText.slice(0, 120));
+const badSubFmt = await call(`/api/projects/${projectId}/subtitles?format=ass`);
+check('invalid subtitle format rejected with 400 SUBTITLE_FORMAT_INVALID', badSubFmt.status === 400 && badSubFmt.payload.code === 'SUBTITLE_FORMAT_INVALID');
+
+// Cover upload (valid 1x1 PNG vs invalid text) + delete
+const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+const badCoverResp = await fetch(`${BASE}/api/projects/${projectId}/cover`, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: Buffer.from('not-a-png-at-all') });
+const badCoverJson = await badCoverResp.json();
+check('invalid cover upload rejected with 415 COVER_INVALID', badCoverResp.status === 415 && badCoverJson.code === 'COVER_INVALID', JSON.stringify(badCoverJson));
+const coverUploadResp = await fetch(`${BASE}/api/projects/${projectId}/cover`, { method: 'POST', headers: { 'Content-Type': 'image/png', 'X-File-Name': 'cover.png' }, body: tinyPng });
+const coverUploadJson = await coverUploadResp.json();
+check('valid cover upload succeeds and serves over /media', coverUploadResp.status === 200 && Boolean(coverUploadJson.cover?.url) && (await fetch(`${BASE}${coverUploadJson.cover.url}`)).ok, JSON.stringify(coverUploadJson.cover));
+
+const m4bEnqueued = await call(`/api/projects/${projectId}/export-m4b`, { method: 'POST', body: JSON.stringify({ author: 'E2E 出品', coverTheme: 'obsidian-gold' }) });
+check('export-m4b accepted (202)', m4bEnqueued.status === 202 && Boolean(m4bEnqueued.payload.id), JSON.stringify(m4bEnqueued.payload));
+const m4bTask = await waitForTask(m4bEnqueued.payload.id);
+check('export-m4b completes with chapters, sidecars, and served file', m4bTask.status === 'completed' && m4bTask.result?.format === 'm4b' && m4bTask.result?.chapterCount >= 1 && (await fetch(`${BASE}${m4bTask.result.url}`)).ok, m4bTask.error || m4bTask.message);
+
+const badAspect = await call(`/api/projects/${projectId}/export-video`, { method: 'POST', body: JSON.stringify({ aspect: 'ultrawide' }) });
+check('export-video rejects unknown aspect with 400 VIDEO_ASPECT_INVALID', badAspect.status === 400 && badAspect.payload.code === 'VIDEO_ASPECT_INVALID');
+const mp4Enqueued = await call(`/api/projects/${projectId}/export-video`, { method: 'POST', body: JSON.stringify({ aspect: 'portrait', coverTheme: 'ink-cyan', burnSubtitles: true, showWaveform: true }) });
+check('export-video accepted (202)', mp4Enqueued.status === 202 && Boolean(mp4Enqueued.payload.id), JSON.stringify(mp4Enqueued.payload));
+const mp4Task = await waitForTask(mp4Enqueued.payload.id);
+check('export-video completes with 720x1280 MP4 served over /media', mp4Task.status === 'completed' && mp4Task.result?.format === 'mp4' && mp4Task.result?.width === 720 && mp4Task.result?.height === 1280 && (await fetch(`${BASE}${mp4Task.result.url}`)).ok, mp4Task.error || mp4Task.message);
+
+const allPubExports = await call(`/api/projects/${projectId}/exports`);
+const pubFormats = new Set((allPubExports.payload.exports || []).map((item) => item.format));
+check('project export history tracks mp3, m4b, and mp4 formats', pubFormats.has('mp3') && pubFormats.has('m4b') && pubFormats.has('mp4'), JSON.stringify([...pubFormats]));
+const delCover = await call(`/api/projects/${projectId}/cover`, { method: 'DELETE' });
+check('project cover can be reset via DELETE /cover', delCover.status === 200 && !delCover.payload.project?.state?.cover);
+
 await call('/api/config', { method: 'PUT', body: JSON.stringify({ sfxProvider: 'custom', sfxEndpoint: `http://127.0.0.1:${fakeLlm.address().port}/invalid-sfx`, sfxCustomBodyTemplate: '{"prompt":"{{prompt}}"}' }) });
 const invalidSound = await call('/api/generate', { method: 'POST', body: JSON.stringify(defaultSoundInput) });
 const invalidResult = await waitForTask(invalidSound.payload.id);

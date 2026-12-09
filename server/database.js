@@ -135,6 +135,12 @@ if (!database.prepare('PRAGMA table_info(audio_cache)').all().some((column) => c
 if (!database.prepare('PRAGMA table_info(book_chapters)').all().some((column) => column.name === 'imported_scene_ids_json')) {
   database.exec("ALTER TABLE book_chapters ADD COLUMN imported_scene_ids_json TEXT NOT NULL DEFAULT '[]'");
 }
+// v0.3.0 路线 5：成片历史扩展格式（mp3/m4b/mp4）、伴随字幕链接（srt/lrc）与分发元信息。
+const exportCols = new Set(database.prepare('PRAGMA table_info(project_exports)').all().map((column) => column.name));
+if (!exportCols.has('format')) database.exec("ALTER TABLE project_exports ADD COLUMN format TEXT NOT NULL DEFAULT 'mp3'");
+if (!exportCols.has('srt_url')) database.exec("ALTER TABLE project_exports ADD COLUMN srt_url TEXT NOT NULL DEFAULT ''");
+if (!exportCols.has('lrc_url')) database.exec("ALTER TABLE project_exports ADD COLUMN lrc_url TEXT NOT NULL DEFAULT ''");
+if (!exportCols.has('meta_json')) database.exec("ALTER TABLE project_exports ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'");
 
 function parseJson(value, fallback) {
   try { return JSON.parse(value); } catch { return fallback; }
@@ -654,18 +660,30 @@ export function pruneAudioFeatures(keepKeys) {
 }
 
 // --- 成片导出历史（project_exports）-------------------------------------------
+function inferExportFormat(filename, format) {
+  if (['mp3', 'm4b', 'mp4'].includes(format)) return format;
+  const lower = String(filename || '').toLowerCase();
+  if (lower.endsWith('.m4b')) return 'm4b';
+  if (lower.endsWith('.mp4')) return 'mp4';
+  return 'mp3';
+}
+
 function projectExportRow(row) {
   if (!row) return null;
   return {
     id: row.id,
     projectId: row.project_id,
     scope: row.scope,
+    format: inferExportFormat(row.filename, row.format),
     episodeId: row.episode_id || '',
     sceneId: row.scene_id || '',
     title: row.title || '',
     filename: row.filename,
     url: row.url,
     attributionUrl: row.attribution_url || '',
+    srtUrl: row.srt_url || '',
+    lrcUrl: row.lrc_url || '',
+    meta: parseJson(row.meta_json || '{}', {}),
     durationMs: Number(row.duration_ms) || 0,
     sceneCount: Number(row.scene_count) || 0,
     trackCount: Number(row.track_count) || 0,
@@ -680,22 +698,24 @@ function projectExportRow(row) {
 
 // 同一项目覆盖同一个输出文件名时复用/替换旧记录，避免导出历史出现指向已被覆盖文件的重复行。
 export function recordProjectExport({
-  projectId, scope = 'full', episodeId = '', sceneId = '', title = '',
-  filename, url, attributionUrl = '', durationMs = 0, sceneCount = 0,
-  trackCount = 0, sizeBytes = 0, lufs = null, targetLufs = null,
-  staleLineCount = null, taskId = '', createdAt = Date.now(),
+  projectId, scope = 'full', format = '', episodeId = '', sceneId = '', title = '',
+  filename, url, attributionUrl = '', srtUrl = '', lrcUrl = '', meta = null,
+  durationMs = 0, sceneCount = 0, trackCount = 0, sizeBytes = 0, lufs = null,
+  targetLufs = null, staleLineCount = null, taskId = '', createdAt = Date.now(),
 }) {
   if (!projectId || !filename || !url) return null;
   const existing = database.prepare('SELECT id FROM project_exports WHERE project_id=? AND filename=?').get(projectId, filename);
   const id = existing?.id || randomUUID();
+  const normalizedFormat = inferExportFormat(filename, format);
   database.prepare(`
     INSERT OR REPLACE INTO project_exports(
-      id,project_id,scope,episode_id,scene_id,title,filename,url,attribution_url,
+      id,project_id,scope,format,episode_id,scene_id,title,filename,url,attribution_url,srt_url,lrc_url,meta_json,
       duration_ms,scene_count,track_count,size_bytes,lufs,target_lufs,stale_line_count,task_id,created_at
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   `).run(
-    id, projectId, String(scope || 'full'), String(episodeId || ''), String(sceneId || ''),
+    id, projectId, String(scope || 'full'), normalizedFormat, String(episodeId || ''), String(sceneId || ''),
     String(title || ''), String(filename), String(url), String(attributionUrl || ''),
+    String(srtUrl || ''), String(lrcUrl || ''), JSON.stringify(meta && typeof meta === 'object' ? meta : {}),
     Math.max(0, Math.round(Number(durationMs) || 0)),
     Math.max(0, Math.round(Number(sceneCount) || 0)),
     Math.max(0, Math.round(Number(trackCount) || 0)),

@@ -22,6 +22,8 @@ import { runtimePaths, safeId } from './media-store.js';
 const ACTIVE_TEMP_GRACE_MS = 10 * 60 * 1000;
 const PREVIEW_SUFFIX = '-预混.mp3';
 const ATTRIBUTION_SUFFIX = '-来源清单.txt';
+const EXPORT_PRIMARY_EXT = /\.(mp3|m4b|mp4)$/i;
+const SIDECAR_SUFFIX = /(-来源清单\.txt|\.srt|\.lrc|\.vtt)$/i;
 
 function httpError(status, code, message) {
   return Object.assign(new Error(message), { status, code });
@@ -69,6 +71,7 @@ export function collectReferencedMediaFiles() {
     for (const asset of state.assets || []) {
       if (asset?.url) mark(asset.url);
     }
+    if (state.cover?.url) mark(state.cover.url);
     for (const record of Object.values(state.lineTakes || {})) {
       for (const take of record?.takes || []) {
         if (take?.audioUrl) mark(take.audioUrl);
@@ -205,7 +208,7 @@ export async function getStorageSummary() {
     for (const file of exportFiles) {
       if (!file.name.startsWith(prefix)) continue;
       pExportBytes += file.size;
-      if (!file.name.endsWith(PREVIEW_SUFFIX) && !file.name.endsWith(ATTRIBUTION_SUFFIX)) pExportCount += 1;
+      if (!file.name.endsWith(PREVIEW_SUFFIX) && !SIDECAR_SUFFIX.test(file.name)) pExportCount += 1;
     }
     return {
       projectId: row.id,
@@ -369,7 +372,7 @@ export async function listExportsWithFiles({ projectId = '' } = {}) {
     });
   }
 
-  // 合并旧版未落入 project_exports 表的磁盘 MP3 文件
+  // 合并旧版未落入 project_exports 表的磁盘成片文件（mp3 / m4b / mp4）
   const targetProjects = projectId
     ? projectRows.filter((row) => row.id === projectId)
     : projectRows;
@@ -377,24 +380,32 @@ export async function listExportsWithFiles({ projectId = '' } = {}) {
     const prefix = `${safeId(row.id)}-`;
     for (const file of diskFiles) {
       if (!file.name.startsWith(prefix)) continue;
-      if (!file.name.endsWith('.mp3') || file.name.endsWith(PREVIEW_SUFFIX)) continue;
+      if (!EXPORT_PRIMARY_EXT.test(file.name) || file.name.endsWith(PREVIEW_SUFFIX)) continue;
       if (seenFilenames.has(file.name)) continue;
       seenFilenames.add(file.name);
-      const baseName = file.name.replace(/\.mp3$/i, '');
+      const extMatch = file.name.match(EXPORT_PRIMARY_EXT);
+      const format = extMatch ? extMatch[1].toLowerCase() : 'mp3';
+      const baseName = file.name.replace(EXPORT_PRIMARY_EXT, '');
       const attrName = `${baseName}${ATTRIBUTION_SUFFIX}`;
-      const scope = file.name.endsWith('-整集.mp3') ? 'full' : file.name.includes('-ep-') ? 'episode' : 'scene';
+      const srtName = `${baseName}.srt`;
+      const lrcName = `${baseName}.lrc`;
+      const scope = baseName.endsWith('-整集') ? 'full' : file.name.includes('-ep-') ? 'episode' : 'scene';
       out.push({
         id: `legacy:${file.name}`,
         projectId: row.id,
         projectName: row.name,
         projectArchived: Boolean(row.archived),
         scope,
+        format,
         episodeId: '',
         sceneId: '',
         title: baseName.slice(prefix.length) || file.name,
         filename: file.name,
         url: `/media/exports/${encodeURIComponent(file.name)}`,
         attributionUrl: diskByName.has(attrName) ? `/media/exports/${encodeURIComponent(attrName)}` : '',
+        srtUrl: diskByName.has(srtName) ? `/media/exports/${encodeURIComponent(srtName)}` : '',
+        lrcUrl: diskByName.has(lrcName) ? `/media/exports/${encodeURIComponent(lrcName)}` : '',
+        meta: {},
         durationMs: 0,
         sceneCount: 0,
         trackCount: 0,
@@ -413,39 +424,60 @@ export async function listExportsWithFiles({ projectId = '' } = {}) {
   return out;
 }
 
+function decodeExportBasename(url) {
+  if (!url) return '';
+  try { return path.basename(decodeURIComponent(String(url))); } catch { return ''; }
+}
+
 /**
- * 删除单条成片记录及磁盘上的 MP3 + 来源清单文件。
+ * 删除单条成片记录及磁盘上的主文件（MP3/M4B/MP4）；无其他成片引用时同步删除伴随的来源清单与字幕文件。
  */
 export async function deleteExportFile({ projectId, exportId }) {
   const id = String(exportId || '');
   let filename = '';
-  let attributionFilename = '';
+  const sidecarCandidates = [];
 
   if (id.startsWith('legacy:')) {
     filename = path.basename(id.slice('legacy:'.length));
     const prefix = `${safeId(projectId)}-`;
-    if (!filename || !filename.startsWith(prefix) || !filename.endsWith('.mp3') || filename.includes('..')) {
+    if (!filename || !filename.startsWith(prefix) || !EXPORT_PRIMARY_EXT.test(filename) || filename.includes('..')) {
       throw httpError(404, 'EXPORT_NOT_FOUND', '导出成片不存在');
     }
     const target = path.join(runtimePaths.EXPORT_DIR, filename);
     if (!existsSync(target)) throw httpError(404, 'EXPORT_NOT_FOUND', '导出成片不存在');
-    attributionFilename = `${filename.replace(/\.mp3$/i, '')}${ATTRIBUTION_SUFFIX}`;
+    const base = filename.replace(EXPORT_PRIMARY_EXT, '');
+    sidecarCandidates.push(`${base}${ATTRIBUTION_SUFFIX}`, `${base}.srt`, `${base}.lrc`);
   } else {
     const record = getProjectExport(id);
     if (!record || record.projectId !== projectId) {
       throw httpError(404, 'EXPORT_NOT_FOUND', '导出成片不存在');
     }
     filename = path.basename(record.filename);
-    if (record.attributionUrl) {
-      try { attributionFilename = path.basename(decodeURIComponent(record.attributionUrl)); } catch { attributionFilename = ''; }
-    } else {
-      attributionFilename = `${filename.replace(/\.mp3$/i, '')}${ATTRIBUTION_SUFFIX}`;
-    }
+    const base = filename.replace(EXPORT_PRIMARY_EXT, '');
+    sidecarCandidates.push(
+      decodeExportBasename(record.attributionUrl) || `${base}${ATTRIBUTION_SUFFIX}`,
+      decodeExportBasename(record.srtUrl),
+      decodeExportBasename(record.lrcUrl),
+    );
     deleteProjectExportRecord(record.id);
   }
 
+  // 若同一项目的其他导出格式（如同一集的 MP3 与 M4B/MP4）仍共享同一字幕或来源清单，则保留该伴随文件。
+  const stillReferenced = new Set();
+  for (const other of listProjectExports(projectId)) {
+    for (const url of [other.attributionUrl, other.srtUrl, other.lrcUrl]) {
+      const name = decodeExportBasename(url);
+      if (name) stillReferenced.add(name);
+    }
+  }
+
+  const toDelete = new Set([filename]);
+  for (const name of sidecarCandidates) {
+    if (name && !stillReferenced.has(name)) toDelete.add(name);
+  }
+
   let freedBytes = 0;
-  for (const name of [filename, attributionFilename]) {
+  for (const name of toDelete) {
     if (!name || name.includes('..')) continue;
     const target = path.join(runtimePaths.EXPORT_DIR, name);
     const info = await stat(target).catch(() => null);

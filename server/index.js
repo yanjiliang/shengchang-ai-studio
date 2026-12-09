@@ -23,6 +23,8 @@ import { annotateStaleness, generationVoiceMap, needsGenerationPredicate, staleL
 import { registerProductionRoutes } from './production-routes.js';
 import { registerProjectManagementRoutes } from './project-management-routes.js';
 import { registerVoiceLibraryRoutes } from './voice-library-routes.js';
+import { registerPublishRoutes } from './publish-routes.js';
+import { writeSidecarSubtitles } from './publish-export.js';
 import { purgeProjectExportFiles } from './storage-manager.js';
 
 const PORT = Number(process.env.SHENGCHANG_API_PORT || 4174);
@@ -270,13 +272,31 @@ app.post('/api/projects/:projectId/export-scene', async (request, response, next
     const exported = await exportSceneTimeline({ projectId: project.id, scene, targetLufs: config.targetLufs });
     const stale = staleLineCount(config, project, { sceneIds: [scene.id] });
     try {
+      const baseName = String(exported.name || '').replace(/\.[^.]+$/, '');
+      const publish = project.state?.publishSettings || {};
+      const sidecars = await writeSidecarSubtitles({
+        project,
+        timeline: exported,
+        baseName,
+        title: `${project.name} · ${scene.title || `场景 ${scene.number || ''}`}`,
+        artist: publish.author || '声场',
+        album: project.name,
+        includeSpeaker: publish.includeSpeaker !== false,
+      });
+      if (sidecars.srtUrl) exported.srtUrl = sidecars.srtUrl;
+      if (sidecars.lrcUrl) exported.lrcUrl = sidecars.lrcUrl;
+    } catch { /* subtitle sidecar is best-effort */ }
+    try {
       recordProjectExport({
         projectId: project.id,
         scope: 'scene',
+        format: 'mp3',
         sceneId: scene.id,
         title: scene.title || `场景 ${scene.number || ''}`,
         filename: exported.name,
         url: exported.url,
+        srtUrl: exported.srtUrl || '',
+        lrcUrl: exported.lrcUrl || '',
         durationMs: exported.durationMs,
         sceneCount: 1,
         trackCount: exported.trackCount || 0,
@@ -507,6 +527,7 @@ registerBookImportRoutes(app);
 registerProductionRoutes(app);
 registerProjectManagementRoutes(app);
 registerVoiceLibraryRoutes(app);
+registerPublishRoutes(app);
 // Unknown API routes must not fall through to the SPA fallback: apiRequest
 // would parse the HTML shell as `{}` and treat the call as a success.
 app.use('/api', (_request, response) => response.status(404).json({ error: '接口不存在' }));

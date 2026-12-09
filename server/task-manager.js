@@ -17,6 +17,7 @@ import { BreezeError, breezeHealth, isBreezeConnectionError } from './breeze.js'
 import { createVoiceDesignJob, runVoiceDesignTask } from './voice-design.js';
 import { createLineTakeJob, runLineTakeTask } from './line-takes.js';
 import { analyzeAndSaveProjectDrift } from './voice-drift.js';
+import { exportProjectM4b, exportProjectVideo, writeSidecarSubtitles } from './publish-export.js';
 
 const MAX_CONCURRENCY = 2;
 const INTERACTIVE_SLOTS = 1;
@@ -452,8 +453,22 @@ async function runTask(task) {
       });
       const exportedSceneIds = (result.scenes || []).map((item) => item.sceneId);
       result.staleLineCount = staleLineCount(config, project, (episodeId || sceneIds) ? { sceneIds: exportedSceneIds } : {});
-      // The attribution sheet rides along with the episode: the creator sees
-      // exactly which sound assets went into it and what each source permits.
+      // 随片生成同步字幕（.srt / .lrc）与来源清单
+      try {
+        const baseName = String(result.name || '').replace(/\.[^.]+$/, '');
+        const publish = project.state?.publishSettings || {};
+        const sidecars = await writeSidecarSubtitles({
+          project,
+          timeline: result,
+          baseName,
+          title: result.episodeTitle ? `${project.name} · ${result.episodeTitle}` : project.name,
+          artist: publish.author || '声场',
+          album: project.name,
+          includeSpeaker: publish.includeSpeaker !== false,
+        });
+        if (sidecars.srtUrl) result.srtUrl = sidecars.srtUrl;
+        if (sidecars.lrcUrl) result.lrcUrl = sidecars.lrcUrl;
+      } catch { /* subtitle sidecar is best-effort */ }
       try {
         const exportedSet = new Set(exportedSceneIds);
         const targetScenes = (episodeId || sceneIds)
@@ -469,11 +484,14 @@ async function runTask(task) {
         recordProjectExport({
           projectId: project.id,
           scope: result.scope || (episodeId ? 'episode' : 'full'),
+          format: 'mp3',
           episodeId: result.episodeId || episodeId,
           title: result.episodeTitle || `${project.name} · 整集`,
           filename: result.name,
           url: result.url,
           attributionUrl: result.attributionUrl || '',
+          srtUrl: result.srtUrl || '',
+          lrcUrl: result.lrcUrl || '',
           durationMs: result.durationMs,
           sceneCount: result.sceneCount,
           trackCount: result.trackCount,
@@ -491,6 +509,159 @@ async function runTask(task) {
     } catch (error) {
       if (error.code === 'TASK_CANCELLED') updatePersistentTask(task.id, { status: 'cancelled', message: episodeId ? '分集导出已取消' : '整集导出已取消', error: '', completedAt: Date.now() });
       else updatePersistentTask(task.id, { status: 'failed', message: episodeId ? '分集导出失败' : '整集导出失败', error: error.message, completedAt: Date.now() });
+    }
+    return;
+  }
+  if (task.kind === 'export-m4b') {
+    const payload = task.payload || {};
+    const episodeId = String(payload.episodeId || '');
+    const sceneId = String(payload.sceneId || '');
+    const sceneIds = Array.isArray(payload.sceneIds) && payload.sceneIds.length ? payload.sceneIds : null;
+    updatePersistentTask(task.id, { status: 'running', progress: 5, message: '正在准备 M4B 有声书时间轴与章节', startedAt: Date.now(), error: '' });
+    try {
+      const project = getProject(task.projectId);
+      if (!project) throw new Error('导出目标项目不存在');
+      const result = await exportProjectM4b({
+        project,
+        targetLufs: config.targetLufs,
+        episodeId,
+        sceneId,
+        sceneIds,
+        author: payload.author || '',
+        coverTheme: payload.coverTheme || '',
+        includeSpeaker: payload.includeSpeaker !== false,
+        shouldCancel: () => Boolean(getPersistentTask(task.id)?.cancelRequested),
+        onProgress: ({ progress, message }) => updatePersistentTask(task.id, { progress, message }),
+      });
+      const exportedSceneIds = (result.scenes || []).map((item) => item.sceneId);
+      result.staleLineCount = staleLineCount(config, project, (episodeId || sceneId || sceneIds) ? { sceneIds: exportedSceneIds } : {});
+      try {
+        const exportedSet = new Set(exportedSceneIds);
+        const targetScenes = (episodeId || sceneId || sceneIds)
+          ? (project.state.scenes || []).filter((scene) => exportedSet.has(scene.id))
+          : (project.state.scenes || []);
+        const lines = targetScenes.flatMap((scene) => scene.lines || []);
+        const attribution = buildAttribution({ lines, assets: project.state.assets || [], builtinIndex: await ensureBuiltinAssets() });
+        const name = String(result.name || '').replace(/\.[^.]+$/, '');
+        await writeFile(path.join(runtimePaths.EXPORT_DIR, `${name}-来源清单.txt`), `${attribution}\n`, 'utf8');
+        result.attributionUrl = `/media/exports/${encodeURIComponent(`${name}-来源清单.txt`)}`;
+      } catch { /* attribution is best-effort */ }
+      try {
+        recordProjectExport({
+          projectId: project.id,
+          scope: result.scope || (sceneId ? 'scene' : episodeId ? 'episode' : 'full'),
+          format: 'm4b',
+          episodeId: result.episodeId || episodeId,
+          sceneId: result.sceneId || sceneId,
+          title: result.episodeTitle || result.sceneTitle || `${project.name} · M4B 有声书`,
+          filename: result.name,
+          url: result.url,
+          attributionUrl: result.attributionUrl || '',
+          srtUrl: result.srtUrl || '',
+          lrcUrl: result.lrcUrl || '',
+          meta: { chapterCount: result.chapterCount || 0, coverTheme: result.coverTheme || '' },
+          durationMs: result.durationMs,
+          sceneCount: result.sceneCount,
+          trackCount: result.trackCount,
+          sizeBytes: result.sizeBytes || 0,
+          lufs: result.lufs,
+          targetLufs: result.targetLufs,
+          staleLineCount: result.staleLineCount,
+          taskId: task.id,
+        });
+      } catch { /* best-effort */ }
+      updatePersistentTask(task.id, {
+        status: 'completed',
+        progress: 100,
+        message: `M4B 有声书导出完成，共 ${result.chapterCount} 个章节`,
+        result,
+        completedAt: Date.now(),
+      });
+    } catch (error) {
+      if (error.code === 'TASK_CANCELLED') updatePersistentTask(task.id, { status: 'cancelled', message: 'M4B 导出已取消', error: '', completedAt: Date.now() });
+      else updatePersistentTask(task.id, { status: 'failed', message: 'M4B 导出失败', error: error.message, completedAt: Date.now() });
+    }
+    return;
+  }
+  if (task.kind === 'export-video') {
+    const payload = task.payload || {};
+    const episodeId = String(payload.episodeId || '');
+    const sceneId = String(payload.sceneId || '');
+    const sceneIds = Array.isArray(payload.sceneIds) && payload.sceneIds.length ? payload.sceneIds : null;
+    updatePersistentTask(task.id, { status: 'running', progress: 5, message: '正在准备 MP4 视频成片混音与字幕', startedAt: Date.now(), error: '' });
+    try {
+      const project = getProject(task.projectId);
+      if (!project) throw new Error('导出目标项目不存在');
+      const result = await exportProjectVideo({
+        project,
+        targetLufs: config.targetLufs,
+        episodeId,
+        sceneId,
+        sceneIds,
+        aspect: payload.aspect || '',
+        coverTheme: payload.coverTheme || '',
+        author: payload.author || '',
+        burnSubtitles: payload.burnSubtitles,
+        includeSpeaker: payload.includeSpeaker,
+        showWaveform: payload.showWaveform,
+        shouldCancel: () => Boolean(getPersistentTask(task.id)?.cancelRequested),
+        onProgress: ({ progress, message }) => updatePersistentTask(task.id, { progress, message }),
+      });
+      const exportedSceneIds = (result.scenes || []).map((item) => item.sceneId);
+      result.staleLineCount = staleLineCount(config, project, (episodeId || sceneId || sceneIds) ? { sceneIds: exportedSceneIds } : {});
+      try {
+        const exportedSet = new Set(exportedSceneIds);
+        const targetScenes = (episodeId || sceneId || sceneIds)
+          ? (project.state.scenes || []).filter((scene) => exportedSet.has(scene.id))
+          : (project.state.scenes || []);
+        const lines = targetScenes.flatMap((scene) => scene.lines || []);
+        const attribution = buildAttribution({ lines, assets: project.state.assets || [], builtinIndex: await ensureBuiltinAssets() });
+        const name = String(result.name || '').replace(/\.[^.]+$/, '');
+        await writeFile(path.join(runtimePaths.EXPORT_DIR, `${name}-来源清单.txt`), `${attribution}\n`, 'utf8');
+        result.attributionUrl = `/media/exports/${encodeURIComponent(`${name}-来源清单.txt`)}`;
+      } catch { /* attribution is best-effort */ }
+      try {
+        recordProjectExport({
+          projectId: project.id,
+          scope: result.scope || (sceneId ? 'scene' : episodeId ? 'episode' : 'full'),
+          format: 'mp4',
+          episodeId: result.episodeId || episodeId,
+          sceneId: result.sceneId || sceneId,
+          title: result.episodeTitle || result.sceneTitle || `${project.name} · 视频成片`,
+          filename: result.name,
+          url: result.url,
+          attributionUrl: result.attributionUrl || '',
+          srtUrl: result.srtUrl || '',
+          lrcUrl: result.lrcUrl || '',
+          meta: {
+            aspect: result.aspect,
+            width: result.width,
+            height: result.height,
+            coverTheme: result.coverTheme,
+            burnSubtitles: result.burnSubtitles,
+            showWaveform: result.showWaveform,
+            cueCount: result.cueCount || 0,
+          },
+          durationMs: result.durationMs,
+          sceneCount: result.sceneCount,
+          trackCount: result.trackCount,
+          sizeBytes: result.sizeBytes || 0,
+          lufs: result.lufs,
+          targetLufs: result.targetLufs,
+          staleLineCount: result.staleLineCount,
+          taskId: task.id,
+        });
+      } catch { /* best-effort */ }
+      updatePersistentTask(task.id, {
+        status: 'completed',
+        progress: 100,
+        message: `MP4 视频成片导出完成（${result.width}×${result.height} · ${result.sceneCount} 场）`,
+        result,
+        completedAt: Date.now(),
+      });
+    } catch (error) {
+      if (error.code === 'TASK_CANCELLED') updatePersistentTask(task.id, { status: 'cancelled', message: '视频导出已取消', error: '', completedAt: Date.now() });
+      else updatePersistentTask(task.id, { status: 'failed', message: '视频导出失败', error: error.message, completedAt: Date.now() });
     }
     return;
   }
@@ -683,6 +854,37 @@ export function enqueueProjectExport(input) {
     ...(Array.isArray(input.sceneIds) && input.sceneIds.length ? { sceneIds: input.sceneIds } : {}),
   };
   const task = createPersistentTask({ kind: 'export-project', projectId: input.projectId, payload });
+  queueMicrotask(pumpQueue);
+  return task;
+}
+
+export function enqueueM4bExport(input) {
+  const payload = {
+    ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
+    ...(input.sceneId ? { sceneId: String(input.sceneId) } : {}),
+    ...(Array.isArray(input.sceneIds) && input.sceneIds.length ? { sceneIds: input.sceneIds } : {}),
+    ...(input.author ? { author: String(input.author).slice(0, 60) } : {}),
+    ...(input.coverTheme ? { coverTheme: String(input.coverTheme) } : {}),
+    ...(input.includeSpeaker !== undefined ? { includeSpeaker: Boolean(input.includeSpeaker) } : {}),
+  };
+  const task = createPersistentTask({ kind: 'export-m4b', projectId: input.projectId, sceneId: input.sceneId || '', payload });
+  queueMicrotask(pumpQueue);
+  return task;
+}
+
+export function enqueueVideoExport(input) {
+  const payload = {
+    ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
+    ...(input.sceneId ? { sceneId: String(input.sceneId) } : {}),
+    ...(Array.isArray(input.sceneIds) && input.sceneIds.length ? { sceneIds: input.sceneIds } : {}),
+    ...(input.aspect ? { aspect: String(input.aspect) } : {}),
+    ...(input.coverTheme ? { coverTheme: String(input.coverTheme) } : {}),
+    ...(input.author ? { author: String(input.author).slice(0, 60) } : {}),
+    ...(input.burnSubtitles !== undefined ? { burnSubtitles: Boolean(input.burnSubtitles) } : {}),
+    ...(input.includeSpeaker !== undefined ? { includeSpeaker: Boolean(input.includeSpeaker) } : {}),
+    ...(input.showWaveform !== undefined ? { showWaveform: Boolean(input.showWaveform) } : {}),
+  };
+  const task = createPersistentTask({ kind: 'export-video', projectId: input.projectId, sceneId: input.sceneId || '', payload });
   queueMicrotask(pumpQueue);
   return task;
 }

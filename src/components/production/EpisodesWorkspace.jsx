@@ -1,5 +1,5 @@
 import {
-  ArrowDown, ArrowUp, BookType, Download, Layers, LoaderCircle, Pause,
+  ArrowDown, ArrowUp, BookType, Download, FileText, Film, Layers, LoaderCircle, Pause,
   Play, Plus, Sparkles, Trash2, WandSparkles, X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -26,6 +26,7 @@ export function EpisodesWorkspace({
   onExportEpisode,
   onGenerateMissing,
   onOpenScene,
+  onOpenPublish,
   onUpdateMixSettings,
   generating = false,
   exporting = false,
@@ -50,7 +51,7 @@ export function EpisodesWorkspace({
       const res = await api.listProjectExports(project.id);
       const map = new Map();
       for (const item of res.exports || []) {
-        if (item.scope === 'episode' && item.episodeId && !map.has(item.episodeId)) {
+        if (item.scope === 'episode' && item.episodeId && (!item.format || item.format === 'mp3') && !map.has(item.episodeId)) {
           map.set(item.episodeId, item);
         }
       }
@@ -265,6 +266,16 @@ export function EpisodesWorkspace({
                         <a className="button ghost-button" href={latestExport.url} download={latestExport.filename}>
                           <Download size={12} />下载 MP3
                         </a>
+                        {latestExport.srtUrl ? (
+                          <a className="button ghost-button" href={latestExport.srtUrl} download>
+                            <FileText size={12} />SRT
+                          </a>
+                        ) : null}
+                        {latestExport.lrcUrl ? (
+                          <a className="button ghost-button" href={latestExport.lrcUrl} download>
+                            <FileText size={12} />LRC
+                          </a>
+                        ) : null}
                         {latestExport.attributionUrl ? (
                           <a className="button ghost-button" href={latestExport.attributionUrl} download>
                             <BookType size={12} />来源清单
@@ -278,6 +289,11 @@ export function EpisodesWorkspace({
                     {stats.missingCount > 0 ? (
                       <button className="button secondary-button" type="button" disabled={generating} onClick={() => onGenerateMissing(ep.sceneIds)}>
                         {generating ? <LoaderCircle size={13} className="spin" /> : <WandSparkles size={13} />}补全本集对白 · {stats.missingCount}
+                      </button>
+                    ) : null}
+                    {onOpenPublish && stats.voicedSceneCount > 0 ? (
+                      <button className="button secondary-button" type="button" onClick={() => onOpenPublish({ kind: 'episode', episodeId: ep.id })}>
+                        <Film size={13} />字幕 / M4B / 视频
                       </button>
                     ) : null}
                     <button

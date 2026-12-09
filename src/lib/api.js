@@ -41,6 +41,28 @@ export const api = {
   exportScene: (projectId, sceneId) => apiRequest(`/api/projects/${projectId}/export-scene`, { method: 'POST', body: JSON.stringify({ sceneId }) }),
   previewScene: (projectId, sceneId) => apiRequest(`/api/projects/${projectId}/preview-scene`, { method: 'POST', body: JSON.stringify({ sceneId }) }),
   exportEpisode: (projectId, options = {}) => apiRequest(`/api/projects/${projectId}/export-episode`, { method: 'POST', ...(options && (options.episodeId || options.sceneIds?.length) ? { body: JSON.stringify(options) } : {}) }),
+  exportM4b: (projectId, options = {}) => apiRequest(`/api/projects/${projectId}/export-m4b`, { method: 'POST', body: JSON.stringify(options || {}) }),
+  exportVideo: (projectId, options = {}) => apiRequest(`/api/projects/${projectId}/export-video`, { method: 'POST', body: JSON.stringify(options || {}) }),
+  subtitleUrl: (projectId, { format = 'srt', episodeId = '', sceneId = '', includeSpeaker = true, preview = false } = {}) => {
+    const params = new URLSearchParams({ format });
+    if (episodeId) params.set('episodeId', episodeId);
+    if (sceneId) params.set('sceneId', sceneId);
+    params.set('includeSpeaker', includeSpeaker ? '1' : '0');
+    if (preview) params.set('preview', '1');
+    return `/api/projects/${encodeURIComponent(projectId)}/subtitles?${params.toString()}`;
+  },
+  previewSubtitles: (projectId, options = {}) => apiRequest(api.subtitleUrl(projectId, { ...options, preview: true })),
+  uploadCover: async (projectId, file) => {
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/cover`, {
+      method: 'POST',
+      headers: { 'Content-Type': file.type || 'image/png', 'X-File-Name': encodeURIComponent(file.name || 'cover.png') },
+      body: await file.arrayBuffer(),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || '封面上传失败');
+    return payload;
+  },
+  deleteCover: (projectId) => apiRequest(`/api/projects/${encodeURIComponent(projectId)}/cover`, { method: 'DELETE' }),
   listProjectExports: (projectId) => apiRequest(`/api/projects/${projectId}/exports`),
   listAllExports: () => apiRequest('/api/exports'),
   deleteProjectExport: (projectId, exportId) => apiRequest(`/api/projects/${projectId}/exports/${encodeURIComponent(exportId)}`, { method: 'DELETE' }),

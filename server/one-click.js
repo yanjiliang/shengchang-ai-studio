@@ -21,6 +21,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pickAssetForEvent } from './asset-recommend.js';
 import { buildAttribution } from './attribution.js';
+import { writeSidecarSubtitles } from './publish-export.js';
 import { breezeAudio, breezeHealth, isBreezeConnectionError } from './breeze.js';
 import { laneFor, PRIORITY } from './breeze-lane.js';
 import { ensureBuiltinAssets, listBuiltinAssets } from './builtin-assets.js';
@@ -864,6 +865,25 @@ export async function runOneClickPipeline(task, config, deps = {}) {
       : '';
     const cacheNote = billing.cacheHits ? `，${billing.cacheHits} 句复用缓存（未调用接口、不计费）` : '';
     let attributionUrl = '';
+    let srtUrl = '';
+    let lrcUrl = '';
+    try {
+      const baseName = String(report.name || '').replace(/\.[^.]+$/, '');
+      if (baseName) {
+        const publish = finalProject?.state?.publishSettings || {};
+        const sidecars = await writeSidecarSubtitles({
+          project: finalProject,
+          timeline: report,
+          baseName,
+          title: finalProject?.name || '作品',
+          artist: publish.author || '声场',
+          album: finalProject?.name || '',
+          includeSpeaker: publish.includeSpeaker !== false,
+        });
+        srtUrl = sidecars.srtUrl || '';
+        lrcUrl = sidecars.lrcUrl || '';
+      }
+    } catch { /* subtitle sidecar is best-effort */ }
     try {
       const lines = (finalProject?.state?.scenes || []).flatMap((scene) => scene.lines || []);
       const usesBuiltin = lines.some((line) => isSoundEvent(line) && String(line.assetId || '').startsWith('builtin-'));
@@ -884,10 +904,13 @@ export async function runOneClickPipeline(task, config, deps = {}) {
       recordProjectExport({
         projectId: task.projectId,
         scope: 'full',
+        format: 'mp3',
         title: `${finalProject?.name || '作品'} · 整集`,
         filename: report.name,
         url: report.url,
         attributionUrl,
+        srtUrl,
+        lrcUrl,
         durationMs: report.durationMs,
         sceneCount: report.sceneCount,
         trackCount: report.trackCount || 0,
@@ -902,7 +925,10 @@ export async function runOneClickPipeline(task, config, deps = {}) {
       status: 'completed', progress: 100, completedAt: Date.now(),
       message: `一键成片完成：${report.sceneCount} 个场景已导出${castNote}${soundNote}${cacheNote}${attention.length ? `，${attention.length} 项待处理` : ''}${attentionNote}`,
       result: {
-        url: report.url, name: report.name, ...(attributionUrl ? { attributionUrl } : {}),
+        url: report.url, name: report.name,
+        ...(attributionUrl ? { attributionUrl } : {}),
+        ...(srtUrl ? { srtUrl } : {}),
+        ...(lrcUrl ? { lrcUrl } : {}),
         sceneCount: report.sceneCount, durationMs: report.durationMs, scenes: report.scenes || [], segments: report.segments || [],
         lufs: report.lufs ?? null, lufsReason: report.lufsReason ?? null, targetLufs: report.targetLufs ?? config.targetLufs ?? null,
         staleLineCount: finalStaleCount, attention, stages: completedStages,

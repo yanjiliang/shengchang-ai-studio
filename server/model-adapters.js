@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { breezeCustomConfig, breezeSettings, explainBreezeFailure, parseSeedHeader, upstreamError } from './breeze.js';
+import { breezeCustomConfig, breezeHealth, breezeSettings, explainBreezeFailure, parseSeedHeader, upstreamError } from './breeze.js';
 import { numberOr } from '../shared/generation-requests.mjs';
+import {
+  COSYVOICE_DEFAULT_ENDPOINT,
+  FISH_AUDIO_DEFAULT_ENDPOINT,
+  INDEXTTS_DEFAULT_ENDPOINT,
+  OPENAI_TTS_DEFAULT_ENDPOINT,
+  VOLCENGINE_DEFAULT_ENDPOINT,
+} from '../shared/tts-presets.mjs';
 
 function requestTimeout(timeoutMs = 90_000) {
   const controller = new AbortController();
@@ -133,11 +140,14 @@ export function assertVoiceMatchesResource(resourceId, voiceId) {
 async function parseAudioResponse(response, config) {
   if (!response.ok) {
     const message = (await response.text()).slice(0, 800);
-    throw new Error(`模型服务返回 ${response.status}: ${message || response.statusText}`);
+    const error = new Error(`模型服务返回 ${response.status}: ${message || response.statusText}`);
+    error.upstreamStatus = response.status;
+    throw error;
   }
   const contentType = response.headers.get('content-type') || '';
-  if (contentType.startsWith('audio/') || config.responseMode === 'binary') {
-    return { buffer: Buffer.from(await response.arrayBuffer()), mime: contentType || audioMime(config.audioFormat) };
+  if (contentType.startsWith('audio/') || contentType.startsWith('application/octet-stream') || config.responseMode === 'binary') {
+    const mime = contentType.startsWith('audio/') ? contentType.split(';')[0].trim() : audioMime(config.audioFormat);
+    return { buffer: Buffer.from(await response.arrayBuffer()), mime };
   }
   const text = await response.text();
   let payloads;
@@ -331,6 +341,7 @@ async function synthesizeCustom(config, request) {
       text: request.text, voiceId: request.voiceId, emotion: request.emotion || '',
       emotionScale: numberOr(request.emotionScale, 1), speed: request.speed || 1, model: config.model, resourceId: config.resourceId,
       subtext: request.subtext || '', distance: request.distance || '',
+      audioFormat: config.audioFormat || 'mp3',
       // 同一套情绪/节奏指令（与豆包 seed-tts-2.0 同源，含 TTS_INSTRUCTION_VERSION）。
       // Breeze：声场的指令为准（breezeInstruction，可能是 '' = 纯克隆）。其他 custom 服务
       // 沿用豆包同源的指令（含 TTS_INSTRUCTION_VERSION）。
@@ -355,7 +366,18 @@ async function synthesizeCustom(config, request) {
       if (Number.isSafeInteger(request.seed)) parsed.seed = request.seed;
       body = JSON.stringify(parsed);
     }
-    const response = await fetch(config.endpoint, { method: 'POST', signal: timeout.signal, headers: { 'Content-Type': 'application/json', ...headers }, body });
+    const contentTypeHeader = Object.entries(headers).find(([key]) => key.toLowerCase() === 'content-type')?.[1] || '';
+    let requestBody = body;
+    const requestHeaders = { 'Content-Type': 'application/json', ...headers };
+    if (/application\/x-www-form-urlencoded/i.test(contentTypeHeader)) {
+      try {
+        const parsed = JSON.parse(body);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          requestBody = new URLSearchParams(Object.entries(parsed).map(([k, v]) => [k, v == null ? '' : String(v)])).toString();
+        }
+      } catch { /* keep template verbatim when already form-encoded */ }
+    }
+    const response = await fetch(config.endpoint, { method: 'POST', signal: timeout.signal, headers: requestHeaders, body: requestBody });
     if (config.breeze && !response.ok) throw await upstreamError(response, '/tts');
     const seed = parseSeedHeader(response.headers.get('x-seed'));
     const audio = await parseAudioResponse(response, config);
@@ -374,6 +396,172 @@ async function synthesizeBreeze(config, request) {
   const custom = breezeCustomConfig(config);
   try { return await synthesizeCustom(custom, request); }
   catch (error) { throw explainBreezeFailure(error, { endpoint: breezeSettings(config).endpoint, timeoutMs: custom.timeoutMs }); }
+}
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+export function isLoopbackEndpoint(endpoint) {
+  try { return LOOPBACK_HOSTS.has(new URL(String(endpoint || '').trim()).hostname.toLowerCase()); } catch { return false; }
+}
+
+function defaultEndpointFor(provider) {
+  if (provider === 'volcengine-api-key') return VOLCENGINE_DEFAULT_ENDPOINT;
+  if (provider === 'fish-audio') return FISH_AUDIO_DEFAULT_ENDPOINT;
+  if (provider === 'cosyvoice') return COSYVOICE_DEFAULT_ENDPOINT;
+  if (provider === 'indextts') return INDEXTTS_DEFAULT_ENDPOINT;
+  if (provider === 'openai-tts') return OPENAI_TTS_DEFAULT_ENDPOINT;
+  return '';
+}
+
+export function ttsRequiresApiKey(provider, endpoint = '') {
+  if (provider === 'volcengine-api-key') return true;
+  if (provider === 'fish-audio' || provider === 'openai-tts') {
+    const resolved = String(endpoint || '').trim() || defaultEndpointFor(provider);
+    return !isLoopbackEndpoint(resolved);
+  }
+  return false;
+}
+
+const clampNumber = (value, min, max, fallback) => {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? Math.min(max, Math.max(min, numeric)) : fallback;
+};
+
+function mergeAuthHeaders(config, label = '自定义请求头') {
+  const headers = parseJsonObject(config.customHeaders, label);
+  const hasAuth = Object.keys(headers).some((key) => key.toLowerCase() === 'authorization');
+  if (config.accessKey && !hasAuth && !Object.values(headers).some((value) => String(value).includes(config.accessKey))) {
+    headers.Authorization = `Bearer ${config.accessKey}`;
+  }
+  return headers;
+}
+
+// Fish Audio / Fish Speech（云端 https://api.fish.audio/v1/tts 或自建本地 Fish Speech）。
+async function synthesizeFishAudio(config, request) {
+  const endpoint = String(config.endpoint || FISH_AUDIO_DEFAULT_ENDPOINT).trim();
+  const timeout = requestTimeout(config.timeoutMs || config.engineTimeoutMs?.['fish-audio'] || 90_000);
+  try {
+    const headers = mergeAuthHeaders(config, 'Fish Audio 请求头');
+    const hasModelHeader = Object.keys(headers).some((key) => key.toLowerCase() === 'model');
+    const model = String(config.model || '').trim() || 's1';
+    if (!hasModelHeader && model) headers.model = model;
+    const format = config.audioFormat === 'ogg_opus' ? 'opus' : (config.audioFormat === 'wav' ? 'wav' : 'mp3');
+    const speed = Number(clampNumber(request.speed, 0.5, 2.0, 1.0).toFixed(2));
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      signal: timeout.signal,
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({
+        text: request.text,
+        reference_id: request.voiceId,
+        format,
+        prosody: { speed },
+        normalize: true,
+      }),
+    });
+    return parseAudioResponse(response, { ...config, audioFormat: config.audioFormat || 'mp3', responseMode: config.responseMode || 'auto' });
+  } finally { timeout.clear(); }
+}
+
+// CosyVoice 2 / 3（Apache-2.0 商用合规）：
+// - 路径含 /inference_sft / /inference_instruct2 等 → 按官方 FunAudioLLM FastAPI multipart 表单发送；
+// - 其他路径（如 /tts JSON 包装服务）→ 发送通用 JSON（含 speaker/spk_id/instruct/speed）。
+async function synthesizeCosyVoice(config, request) {
+  const endpoint = String(config.endpoint || COSYVOICE_DEFAULT_ENDPOINT).trim();
+  const timeout = requestTimeout(config.timeoutMs || config.engineTimeoutMs?.cosyvoice || 180_000);
+  try {
+    const headers = mergeAuthHeaders(config, 'CosyVoice 请求头');
+    const instruction = breezeInstruction(request);
+    const speed = Number(clampNumber(request.speed, 0.5, 2.0, 1.0).toFixed(2));
+    let pathname = '';
+    try { pathname = new URL(endpoint).pathname; } catch { pathname = endpoint; }
+    const isFastApiForm = /\/inference_(sft|instruct2?|cross_lingual|zero_shot)\b/i.test(pathname);
+    let response;
+    if (isFastApiForm) {
+      const form = new FormData();
+      form.append('tts_text', request.text);
+      form.append('spk_id', request.voiceId);
+      if (instruction || /\/inference_instruct/i.test(pathname)) form.append('instruct_text', instruction);
+      // 去掉可能误填的 Content-Type，让 fetch 自动带上 multipart boundary
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'content-type') delete headers[key];
+      }
+      response = await fetch(endpoint, { method: 'POST', signal: timeout.signal, headers, body: form });
+    } else {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        signal: timeout.signal,
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          text: request.text,
+          speaker: request.voiceId,
+          spk_id: request.voiceId,
+          voice_id: request.voiceId,
+          instruct: instruction,
+          instruct_text: instruction,
+          speed,
+          format: config.audioFormat || 'wav',
+          ...(config.model ? { model: config.model } : {}),
+        }),
+      });
+    }
+    return parseAudioResponse(response, { ...config, audioFormat: config.audioFormat || 'wav', responseMode: config.responseMode || 'auto' });
+  } finally { timeout.clear(); }
+}
+
+// IndexTTS / IndexTTS-2（B 站开源 Apache-2.0 商用合规）：支持情感引导与 emo_alpha 调节。
+async function synthesizeIndexTts(config, request) {
+  const endpoint = String(config.endpoint || INDEXTTS_DEFAULT_ENDPOINT).trim();
+  const timeout = requestTimeout(config.timeoutMs || config.engineTimeoutMs?.indextts || 180_000);
+  try {
+    const headers = mergeAuthHeaders(config, 'IndexTTS 请求头');
+    const instruction = breezeInstruction(request);
+    const speed = Number(clampNumber(request.speed, 0.5, 2.0, 1.0).toFixed(2));
+    const emoAlpha = request.emotionOff === true ? 0 : Number(clampNumber(numberOr(request.emotionScale, 0.6), 0, 1, 0.6).toFixed(2));
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      signal: timeout.signal,
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({
+        text: request.text,
+        character: request.voiceId,
+        voice_id: request.voiceId,
+        emotion: request.emotionOff === true ? '' : (request.emotion || ''),
+        emo_alpha: emoAlpha,
+        speed,
+        instruction,
+        format: config.audioFormat || 'wav',
+        ...(config.model ? { model: config.model } : {}),
+        ...(Number.isSafeInteger(request.seed) ? { seed: request.seed } : {}),
+      }),
+    });
+    return parseAudioResponse(response, { ...config, audioFormat: config.audioFormat || 'wav', responseMode: config.responseMode || 'auto' });
+  } finally { timeout.clear(); }
+}
+
+// OpenAI 兼容 /v1/audio/speech（OpenAI gpt-4o-mini-tts / 硅基流动 CosyVoice2 / Kokoro-FastAPI 等）。
+async function synthesizeOpenAiTts(config, request) {
+  const endpoint = String(config.endpoint || OPENAI_TTS_DEFAULT_ENDPOINT).trim();
+  const timeout = requestTimeout(config.timeoutMs || config.engineTimeoutMs?.['openai-tts'] || 90_000);
+  try {
+    const headers = mergeAuthHeaders(config, 'OpenAI TTS 请求头');
+    const instruction = breezeInstruction(request);
+    const responseFormat = config.audioFormat === 'ogg_opus' ? 'opus' : (config.audioFormat === 'wav' ? 'wav' : 'mp3');
+    const speed = Number(clampNumber(request.speed, 0.25, 4.0, 1.0).toFixed(2));
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      signal: timeout.signal,
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({
+        model: String(config.model || '').trim() || 'gpt-4o-mini-tts',
+        input: request.text,
+        voice: request.voiceId,
+        response_format: responseFormat,
+        speed,
+        ...(instruction ? { instructions: instruction } : {}),
+      }),
+    });
+    return parseAudioResponse(response, { ...config, audioFormat: config.audioFormat || 'mp3', responseMode: config.responseMode || 'auto' });
+  } finally { timeout.clear(); }
 }
 
 function writeWavHeader(buffer, sampleRate = 24000, channels = 1) {
@@ -560,15 +748,51 @@ export async function synthesizeSound(config, request) {
   throw new Error(`不支持的音效生成适配器: ${provider}`);
 }
 
+function ttsConfigError(field, message) {
+  return Object.assign(new Error(message), { status: 400, code: 'TTS_CONFIG_INVALID', field });
+}
+
+function assertHttpUrl(value, field, label) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) throw ttsConfigError(field, `请填写${label}`);
+  let parsed;
+  try { parsed = new URL(trimmed); } catch { parsed = null; }
+  if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) {
+    throw ttsConfigError(field, `${label}需为有效的 http:// 或 https:// 地址`);
+  }
+}
+
 export function validateProviderConfig(config) {
-  if (config.provider === 'demo') return;
+  const provider = config.provider || 'demo';
+  if (provider === 'demo') return;
   // 本地 Breeze 服务不需要凭证，只要地址合法。
-  if (config.provider === 'breeze') { breezeSettings(config); return; }
-  if (!config.endpoint) throw new Error('请填写接口地址');
-  // 自定义 HTTP 接口（如本机 Breeze TTS）可以不鉴权：凭证只对豆包必填，
-  // custom 填了 accessKey 才会附带 Authorization 头。
-  if (config.provider === 'volcengine-api-key' && !config.accessKey) throw new Error('请填写访问凭证');
-  if (config.provider === 'volcengine-api-key' && !config.resourceId) throw new Error('请选择豆包语音模型');
+  if (provider === 'breeze') { breezeSettings(config); return; }
+  if (provider === 'volcengine-api-key') {
+    if (!config.endpoint) throw ttsConfigError('endpoint', '请填写接口地址');
+    if (!config.accessKey) throw ttsConfigError('accessKey', '请填写访问凭证');
+    if (!config.resourceId) throw ttsConfigError('resourceId', '请选择豆包语音模型');
+    return;
+  }
+  if (['fish-audio', 'cosyvoice', 'indextts', 'openai-tts'].includes(provider)) {
+    const endpoint = String(config.endpoint || '').trim() || defaultEndpointFor(provider);
+    assertHttpUrl(endpoint, 'endpoint', '接口地址');
+    if (ttsRequiresApiKey(provider, endpoint) && !config.accessKey) {
+      throw ttsConfigError('accessKey', '请填写访问凭证（API Key）');
+    }
+    try { parseJsonObject(config.customHeaders, '自定义请求头'); } catch (error) {
+      throw ttsConfigError('customHeaders', error.message);
+    }
+    return;
+  }
+  if (provider === 'custom') {
+    if (!config.endpoint) throw ttsConfigError('endpoint', '请填写接口地址');
+    assertHttpUrl(config.endpoint, 'endpoint', '接口地址');
+    try { parseJsonObject(config.customHeaders, '自定义请求头'); } catch (error) {
+      throw ttsConfigError('customHeaders', error.message);
+    }
+    return;
+  }
+  throw ttsConfigError('provider', `不支持的模型适配器: ${provider}`);
 }
 
 export async function synthesize(config, request) {
@@ -577,9 +801,104 @@ export async function synthesize(config, request) {
   if (!request.voiceId?.trim()) throw new Error('请先在“角色音色”中为该角色绑定 voice_id');
   if (config.provider === 'demo') return demoAudio(request, config);
   if (config.provider === 'volcengine-api-key') return synthesizeVolcengineApiKey(config, request);
+  if (config.provider === 'fish-audio') return synthesizeFishAudio(config, request);
+  if (config.provider === 'cosyvoice') return synthesizeCosyVoice(config, request);
+  if (config.provider === 'indextts') return synthesizeIndexTts(config, request);
+  if (config.provider === 'openai-tts') return synthesizeOpenAiTts(config, request);
   if (config.provider === 'custom') return synthesizeCustom(config, request);
   if (config.provider === 'breeze') return synthesizeBreeze(config, request);
   throw new Error(`不支持的模型适配器: ${config.provider}`);
+}
+
+function defaultTestVoiceId(config) {
+  if (config.provider === 'demo') return 'demo_narrator_warm';
+  if (config.provider === 'volcengine-api-key' && config.resourceId === 'seed-tts-2.0') return 'zh_female_cancan_uranus_bigtts';
+  if (config.provider === 'openai-tts') {
+    const endpoint = String(config.endpoint || OPENAI_TTS_DEFAULT_ENDPOINT);
+    if (/siliconflow\.cn/i.test(endpoint)) {
+      const model = String(config.model || 'FunAudioLLM/CosyVoice2-0.5B').trim();
+      return `${model}:alex`;
+    }
+    return 'alloy';
+  }
+  return '';
+}
+
+// 语音引擎连通性测试：本地校验失败抛出 400 TTS_CONFIG_INVALID；
+// 上游连通与鉴权结果统一返回 { ok, latencyMs, code, message, provider, mime?, bytes?, previewUrl? }。
+export async function testTtsConnection(config, { voiceId = '', text = '' } = {}) {
+  validateProviderConfig(config);
+  const provider = config.provider || 'demo';
+  const started = Date.now();
+  if (provider === 'breeze') {
+    const health = await breezeHealth(config);
+    return {
+      ok: Boolean(health.reachable),
+      latencyMs: health.latencyMs ?? (Date.now() - started),
+      code: health.reachable ? null : (health.status === 'timeout' ? 'TTS_TIMEOUT' : 'TTS_UNREACHABLE'),
+      message: health.reachable
+        ? `本地 Breeze 服务连接正常${Number.isFinite(health.voiceCount) ? `（已注册 ${health.voiceCount} 个音色）` : ''}`
+        : (health.error || '无法连接本地 Breeze 服务'),
+      provider,
+      voiceCount: health.voiceCount ?? null,
+    };
+  }
+  const testVoice = String(voiceId || '').trim() || defaultTestVoiceId(config);
+  if (!testVoice) {
+    throw ttsConfigError('testVoiceId', '请填写一个测试用音色 ID（voice_id / reference_id / spk_id）');
+  }
+  const testText = String(text || '').trim().slice(0, 60) || '声场语音连接测试正常。';
+  const configuredTimeout = Number(config.engineTimeoutMs?.[provider] ?? config.timeoutMs);
+  const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? Math.min(configuredTimeout, 30_000) : 30_000;
+  try {
+    const result = await synthesize(
+      { ...config, timeoutMs, engineTimeoutMs: { ...(config.engineTimeoutMs || {}), [provider]: timeoutMs } },
+      { text: testText, voiceId: testVoice, speed: 1, emotion: '平静', emotionScale: 0.3 },
+    );
+    const latencyMs = Date.now() - started;
+    if (!result?.buffer?.length) {
+      return { ok: false, latencyMs, code: 'TTS_UPSTREAM', provider, message: '接口返回成功，但音频内容为空' };
+    }
+    const previewUrl = result.buffer.length <= 2_000_000
+      ? `data:${result.mime || 'audio/mpeg'};base64,${result.buffer.toString('base64')}`
+      : '';
+    return {
+      ok: true,
+      latencyMs,
+      code: null,
+      provider,
+      message: provider === 'demo'
+        ? '演示引擎就绪（离线合成占位音）'
+        : `语音连接正常（收到 ${(result.buffer.length / 1024).toFixed(1)} KB 音频）`,
+      mime: result.mime || audioMime(config.audioFormat),
+      bytes: result.buffer.length,
+      previewUrl,
+    };
+  } catch (error) {
+    const latencyMs = Date.now() - started;
+    const status = Number(error?.upstreamStatus) || 0;
+    const raw = redactSecret(error?.cause?.message || error?.message || '连接失败', config.accessKey)
+      .replace(/bearer\s+[A-Za-z0-9._~+\/=-]{6,}/gi, 'Bearer ***');
+    if (status === 401 || status === 403) {
+      return { ok: false, latencyMs, code: 'TTS_AUTH', status, provider, message: `认证失败，请检查 API Key 或请求头：${raw.slice(0, 220)}` };
+    }
+    if (status === 404) {
+      return { ok: false, latencyMs, code: 'TTS_NOT_FOUND', status, provider, message: `接口路径不存在（404），请检查接口地址：${raw.slice(0, 220)}` };
+    }
+    const timedOut = error?.name === 'AbortError' || error?.name === 'TimeoutError';
+    if (timedOut) {
+      return { ok: false, latencyMs, code: 'TTS_TIMEOUT', provider, message: `连接超时（${Math.round(timeoutMs / 1000)} 秒未响应）` };
+    }
+    const isNetwork = /fetch failed|ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|network/i.test(raw);
+    return {
+      ok: false,
+      latencyMs,
+      code: isNetwork ? 'TTS_UNREACHABLE' : 'TTS_UPSTREAM',
+      ...(status ? { status } : {}),
+      provider,
+      message: raw.slice(0, 300),
+    };
+  }
 }
 
 export async function designVoice(config, input) {

@@ -66,7 +66,7 @@ paths:
       operationId: putConfig
       tags: [engine]
       summary: 保存配置，回脱敏后的 PublicConfig
-      description: '语音（TTS）设置按引擎分槽保存（demo、volcengine-api-key、breeze、custom），切引擎不会清空别的引擎的地址和 Key。平铺字段 endpoint、accessKey、resourceId、model、audioFormat、sampleRate、responseMode、customHeaders、customBodyTemplate 写进目标引擎那一槽——请求里带了 provider 且与当前不同时就是新引擎；这种切引擎的请求只写真正改过的字段（等于设置页预设、或与上一个引擎回传值相同的字段不覆盖目标槽已保存的值）。accessKey 留空时，只有本槽规范化后的地址没变才沿用已保存的 Key，换了地址就清空本槽 Key 和请求头里的旧密钥（豆包的空地址等同官方默认地址）。请求体里的 ttsProviders 是只读摘要，会被忽略。文本模型（llm*）和音效（sfx*）字段结构不变，规则同前。'
+      description: '语音（TTS）设置按引擎分槽保存（demo、volcengine-api-key、breeze、fish-audio、cosyvoice、indextts、openai-tts、custom），切引擎不会清空别的引擎的地址和 Key。平铺字段 endpoint、accessKey、resourceId、model、audioFormat、sampleRate、responseMode、customHeaders、customBodyTemplate 写进目标引擎那一槽——请求里带了 provider 且与当前不同时就是新引擎；这种切引擎的请求只写真正改过的字段（等于设置页预设、或与上一个引擎回传值相同的字段不覆盖目标槽已保存的值）。accessKey 留空时，只有本槽规范化后的地址没变才沿用已保存的 Key，换了地址就清空本槽 Key 和请求头里的旧密钥（内置引擎的空地址等同其默认地址）。请求体里的 ttsProviders 是只读摘要，会被忽略。文本模型（llm*）、音效（sfx*）和自动转写（asr*）字段独立保存，密钥按对应地址变化自动隔离。'
       requestBody:
         content:
           application/json:
@@ -103,6 +103,34 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/TestLlmResult' }
+  /api/config/test-tts:
+    post:
+      operationId: postConfigTestTts
+      tags: [engine]
+      summary: 设置页「测试语音连接」，探测当前语音引擎连通性并生成试听片段
+      description: '支持 demo、breeze、volcengine-api-key、fish-audio、cosyvoice、indextts、openai-tts、custom。密钥留空时沿用本槽已保存 Key（换地址自动隔离）。本地校验失败回 400 TTS_CONFIG_INVALID；上游检测结果一律回 200，成功时附带可内联播放的 previewUrl。'
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '200':
+          description: 测试已完成（连通与否看 ok / code）
+        '400': { $ref: '#/components/responses/Error' }
+  /api/config/test-asr:
+    post:
+      operationId: postConfigTestAsr
+      tags: [engine]
+      summary: 设置页「测试转写服务」，探测本地 MLX-Whisper / CLI 或 OpenAI 兼容 ASR 服务
+      description: '支持 auto、breeze、local-cli、openai-whisper。本地校验失败回 400 ASR_CONFIG_INVALID；连通检测结果统一回 200（ok / code / engine / model / message）。'
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '200':
+          description: 测试已完成（连通与否看 ok / code）
+        '400': { $ref: '#/components/responses/Error' }
   /api/engines/breeze/health:
     get:
       operationId: getEnginesBreezeHealth
@@ -274,10 +302,44 @@ paths:
     post:
       operationId: postProjectsRolesVoiceReferenceTranscribe
       tags: [voices]
-      summary: 自动转写（未实现，固定 501 ASR_NOT_IMPLEMENTED）
+      summary: 参考音自动转写（ASR）——自动识别上传录音里的逐字原话
+      description: '接收 multipart/form-data（file + 可选 language），经 FFmpeg 转为 16kHz 单声道 WAV 后调用本地 Breeze MLX-Whisper、本机 whisper CLI 或配置的 OpenAI 兼容转写接口，返回规范化后的逐字原话（上限 500 字）与时长提示。'
       parameters: [ { $ref: '#/components/parameters/projectId' }, { $ref: '#/components/parameters/roleId' } ]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary, description: 'audio/*，≤ 20MB，时长 ≤ 60 秒' }
+                language: { type: string, description: '可选语言代码（默认取全局 asrLanguage，如 zh / en / auto）' }
       responses:
-        '501': { $ref: '#/components/responses/Error' }
+        '200':
+          description: 转写成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transcript, language, durationMs, engine, model, latencyMs, truncated, warnings]
+                properties:
+                  transcript: { type: string }
+                  language: { type: string }
+                  durationMs: { type: integer }
+                  engine: { type: string }
+                  model: { type: string }
+                  latencyMs: { type: integer }
+                  truncated: { type: boolean }
+                  warnings: { type: array, items: { type: object, additionalProperties: true } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/voice-readiness:
     get:
       operationId: getProjectsVoiceReadiness
@@ -761,7 +823,7 @@ components:
   schemas:
     Engine:
       type: string
-      enum: [breeze, volcengine, custom, demo]
+      enum: [breeze, volcengine-api-key, fish-audio, cosyvoice, indextts, openai-tts, custom, demo]
     ExportPrecheck:
       type: object
       required: [projectId, sceneId, dialogueLineCount, staleLineCount, staleLines, missingAudioLineCount, missingFileLineCount, missingFileLines, pendingLineCount, pendingCharCount, ok]
@@ -834,7 +896,19 @@ components:
         - REFERENCE_UNREADABLE
         - REFERENCE_FILE_MISSING   # 409
         - REFERENCE_NOT_FOUND      # 404
-        - ASR_NOT_IMPLEMENTED      # 501
+        - ASR_NOT_IMPLEMENTED      # 501（历史保留）
+        - ASR_CONFIG_INVALID       # 400，转写服务配置无效
+        - ASR_UNAVAILABLE          # 503，本机未检测到 MLX-Whisper/CLI 或转写服务不可达
+        - ASR_AUTH                 # 502，上游转写服务认证失败（401/403）
+        - ASR_NOT_FOUND            # 502，上游转写接口路径不存在（404）
+        - ASR_TIMEOUT              # 504，转写请求超时
+        - ASR_UPSTREAM             # 422/502，上游转写服务异常或未识别到语音
+        - TTS_CONFIG_INVALID       # 400，语音引擎配置校验失败
+        - TTS_AUTH                 # 语音连接测试上游认证失败
+        - TTS_NOT_FOUND            # 语音连接测试接口 404
+        - TTS_UNREACHABLE          # 语音连接测试网络不可达
+        - TTS_TIMEOUT              # 语音连接测试超时
+        - TTS_UPSTREAM             # 语音连接测试其他上游错误
         - BREEZE_UNREACHABLE       # 503；也是生成 / 一键成片 / 单句试听任务整体停止时的 result.code（预检连不上，或运行中重试 2 次仍连不上）
         - BREEZE_TIMEOUT           # 504
         - BREEZE_UPSTREAM          # 上游 4xx → 422，5xx → 502
@@ -921,9 +995,17 @@ components:
         hasAccessKey: { type: boolean }
         hasLlmApiKey: { type: boolean }
         hasSfxAccessKey: { type: boolean }
+        hasAsrApiKey: { type: boolean }
+        asrApiKeyRequired: { type: boolean }
         secretHint: { $ref: '#/components/schemas/SecretHint' }
         llmSecretHint: { $ref: '#/components/schemas/SecretHint' }
         sfxSecretHint: { $ref: '#/components/schemas/SecretHint' }
+        asrSecretHint: { $ref: '#/components/schemas/SecretHint' }
+        asrProvider: { type: string, enum: [auto, breeze, local-cli, openai-whisper] }
+        asrEndpoint: { type: string }
+        asrModel: { type: string }
+        asrLanguage: { type: string }
+        asrTimeoutMs: { type: integer, minimum: 5000, maximum: 600000, default: 120000 }
         customHeaders: { type: string, description: 'JSON 字符串；名字含 authorization/token/key/secret 的头值显示为 __SAVED_SECRET__，原样回传即保留（地址没变时）' }
         sfxCustomHeaders: { type: string, description: '同 customHeaders 的脱敏规则' }
         sfxTimeoutMs: { type: integer, minimum: 5000, maximum: 1800000, default: 120000, description: '自定义音效 HTTP 请求超时（毫秒）' }
@@ -931,7 +1013,7 @@ components:
         endpoint: { type: string, description: '当前引擎那一槽的地址（resourceId、model、audioFormat 等平铺 TTS 字段同样反映当前引擎）' }
         ttsProviders:
           type: object
-          description: '每个语音引擎各自保存的设置摘要（不含 Key 值；请求头密钥打码）。键为 demo、volcengine-api-key、breeze、custom。只读，PUT 时忽略。'
+          description: '每个语音引擎各自保存的设置摘要（不含 Key 值；请求头密钥打码）。键为 demo、volcengine-api-key、breeze、fish-audio、cosyvoice、indextts、openai-tts、custom。只读，PUT 时忽略。'
           additionalProperties: { $ref: '#/components/schemas/TtsProviderSummary' }
     TtsProviderSummary:
       type: object

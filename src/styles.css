@@ -1004,5 +1004,21 @@ button.issue-copy { padding: 0; border: 0; background: transparent; font: inheri
 .crossfade-select select { height: 24px; border: 0; background: transparent; color: var(--color-text); font-size: 10px; outline: none; cursor: pointer; }
 .timeline-track.is-overlapping .track-lane i { border-color: var(--color-gold); }
 
+/* v0.3.0 · 路线 4（多语音引擎切换 / 商用合规标识 / 语音与 ASR 连通测试 / 上传参考音 ASR） */
+.engine-options-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.engine-option-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
+.engine-badge { font-style: normal; font-size: 9px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--color-line-strong); color: var(--color-muted); white-space: nowrap; }
+.engine-badge.is-commercial { border-color: color-mix(in srgb, var(--color-mint) 48%, var(--color-line)); color: var(--color-mint); background: color-mix(in srgb, var(--color-mint) 10%, transparent); }
+.engine-badge.is-noncommercial { border-color: color-mix(in srgb, var(--color-gold) 45%, var(--color-line)); color: var(--color-gold); background: color-mix(in srgb, var(--color-gold) 10%, transparent); }
+.preset-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.tts-test-voice-field { margin-top: 8px; }
+.vd-upload-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.vd-asr-status { display: flex; align-items: flex-start; gap: 6px; margin: 0; padding: 7px 10px; border-radius: var(--radius-sm); border: 1px solid color-mix(in srgb, var(--color-mint) 45%, var(--color-line)); background: color-mix(in srgb, var(--color-mint) 10%, transparent); color: var(--color-text-soft); font-size: 10px; line-height: 1.45; }
+.vd-asr-status svg { flex-shrink: 0; color: var(--color-mint); margin-top: 2px; }
+.vd-asr-error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border-radius: var(--radius-sm); border: 1px solid color-mix(in srgb, var(--color-danger) 45%, var(--color-line)); background: color-mix(in srgb, var(--color-danger) 10%, transparent); color: var(--color-text-soft); font-size: 10px; line-height: 1.45; }
+.vd-asr-error svg { flex-shrink: 0; color: var(--color-danger); }
+.vd-asr-error span { flex: 1; min-width: 180px; }
+
+
 
 

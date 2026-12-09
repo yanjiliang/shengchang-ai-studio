@@ -1,4 +1,4 @@
-import { AlertTriangle, BookmarkPlus, Check, ChevronDown, LoaderCircle, LockKeyhole, Pause, Play, RefreshCw, RotateCcw, Sparkles, Upload, Wifi, WifiOff, X } from 'lucide-react';
+import { AlertTriangle, BookmarkPlus, Check, ChevronDown, LoaderCircle, LockKeyhole, Mic, Pause, Play, RefreshCw, RotateCcw, Sparkles, Upload, Wifi, WifiOff, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api.js';
 import { chainApi } from '../../lib/chain-api.js';
@@ -154,7 +154,7 @@ function DescribeTab({ character, draft, actions, canGenerate, generating, testL
   );
 }
 
-function UploadTab({ character, onLockUpload }) {
+function UploadTab({ character, projectId, onLockUpload, onOpenSettings }) {
   const [file, setFile] = useState(null);
   const [durationSec, setDurationSec] = useState(null);
   const [decodeError, setDecodeError] = useState('');
@@ -162,9 +162,12 @@ function UploadTab({ character, onLockUpload }) {
   const [consent, setConsent] = useState(false);
   const [touched, setTouched] = useState(false);
   const [previewUrl, setPreviewUrl] = useState('');
+  const [transcribing, setTranscribing] = useState(false);
+  const [asrInfo, setAsrInfo] = useState(null);
+  const [asrError, setAsrError] = useState(null);
   useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
   const choose = (picked) => {
-    setFile(picked); setDurationSec(null); setDecodeError(''); setTouched(false);
+    setFile(picked); setDurationSec(null); setDecodeError(''); setTouched(false); setAsrInfo(null); setAsrError(null);
     if (!picked) return;
     const url = URL.createObjectURL(picked); setPreviewUrl(url);
     const probe = new Audio(); probe.preload = 'metadata';
@@ -172,17 +175,62 @@ function UploadTab({ character, onLockUpload }) {
     probe.onerror = () => setDecodeError('decode');
     probe.src = url;
   };
+  const transcribe = async () => {
+    if (!file || transcribing || !projectId) return;
+    setTranscribing(true);
+    setAsrError(null);
+    setAsrInfo(null);
+    try {
+      const result = await chainApi.transcribeReference(character.id, { projectId, file });
+      if (result.transcript) setTranscript(result.transcript);
+      if (!Number.isFinite(durationSec) && Number.isFinite(result.durationMs) && result.durationMs > 0) {
+        setDurationSec(result.durationMs / 1000);
+      }
+      setAsrInfo({
+        engine: result.engine || 'ASR',
+        latencySec: Number.isFinite(result.latencyMs) ? (result.latencyMs / 1000).toFixed(1) : '',
+        truncated: Boolean(result.truncated),
+      });
+    } catch (failure) {
+      setAsrError({ message: failure.message || '自动转写失败，请手动输入原话', code: failure.code || '' });
+    } finally {
+      setTranscribing(false);
+    }
+  };
   const checks = uploadChecks({ durationSec, transcript, consent, decodeError });
   const visibleErrors = checks.errors.filter((item) => touched || item.field === 'file' && file);
   const fieldError = (field) => visibleErrors.find((item) => item.field === field);
   const fieldWarning = (field) => checks.warnings.find((item) => item.field === field);
   return (
     <div className="vd-upload">
-      <p className="vd-step-sub">上传一段 5–30 秒（建议 10 到 30 秒）、只有一个人说话的录音，并写下录音里说的原话。之后{character.name}的每句台词都从这段录音克隆。</p>
+      <p className="vd-step-sub">上传一段 5–30 秒（建议 10 到 30 秒）、只有一个人说话的录音，可点击「自动转写原话」识别逐字文本并校对，或直接手动填写。</p>
       <label className="setting-field"><span>录音文件（wav / mp3 / m4a）</span><input type="file" accept="audio/*,.wav,.mp3,.m4a" aria-invalid={Boolean(fieldError('file'))} onChange={(event) => choose(event.target.files?.[0] || null)} />{file ? <small>{file.name}{Number.isFinite(durationSec) ? ` · ${durationSec.toFixed(1)} 秒` : ''}</small> : null}{fieldError('file') ? <small className="field-error" role="alert">{fieldError('file').text}</small> : fieldWarning('file') ? <small className="field-warning" role="note">{fieldWarning('file').text}</small> : null}</label>
-      {previewUrl && !decodeError ? <PlayButton id={`upload:${character.id}`} url={previewUrl} label="上传的录音" /> : null}
-      <label className="setting-field"><span>录音里说的原话</span><textarea rows={3} value={transcript} aria-invalid={Boolean(fieldError('transcript'))} aria-describedby={`vd-transcript-note-${character.id}`} placeholder="手动输入录音里的每句话，一字不差，包括语气词" onChange={(event) => setTranscript(event.target.value)} />
-        <small id={`vd-transcript-note-${character.id}`}>必填，请手动输入。 · {[...transcript.replace(/\s+/g, '')].length} 字</small>
+      {file ? (
+        <div className="vd-upload-actions">
+          {previewUrl && !decodeError ? <PlayButton id={`upload:${character.id}`} url={previewUrl} label="上传的录音" /> : null}
+          {chainApi.capabilities.transcribeReference ? (
+            <button className="button secondary-button" type="button" disabled={transcribing || Boolean(decodeError)} onClick={transcribe}>
+              {transcribing ? <LoaderCircle size={13} className="spin" /> : <Mic size={13} />}
+              {transcribing ? '正在识别原话…' : transcript.trim() ? '重新自动转写' : '自动转写原话（ASR）'}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {asrInfo ? (
+        <p className="vd-asr-status" role="status">
+          <Check size={13} aria-hidden="true" />
+          <span>已由 {asrInfo.engine} 自动识别{asrInfo.latencySec ? `（${asrInfo.latencySec}s）` : ''}，请核对错别字与标点{asrInfo.truncated ? '（超出 500 字部分已自动截断）' : ''}。</span>
+        </p>
+      ) : null}
+      {asrError ? (
+        <div className="vd-asr-error" role="alert">
+          <AlertTriangle size={13} aria-hidden="true" />
+          <span>{asrError.message}</span>
+          {onOpenSettings ? <button className="button ghost-button" type="button" onClick={onOpenSettings}>去配置 ASR</button> : null}
+        </div>
+      ) : null}
+      <label className="setting-field"><span>录音里说的原话</span><textarea rows={3} value={transcript} aria-invalid={Boolean(fieldError('transcript'))} aria-describedby={`vd-transcript-note-${character.id}`} placeholder="可点击上方「自动转写原话」，或手动输入录音里的每句话（一字不差，包括语气词）" onChange={(event) => setTranscript(event.target.value)} />
+        <small id={`vd-transcript-note-${character.id}`}>必填，支持自动转写后校对或手动输入。 · {[...transcript.replace(/\s+/g, '')].length} 字</small>
         {fieldError('transcript') ? <small className="field-error" role="alert">{fieldError('transcript').text}</small> : fieldWarning('transcript') ? <small className="field-warning">{fieldWarning('transcript').text}</small> : null}
       </label>
       <label className="vd-consent"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /><span>{CONSENT_TEXT}</span></label>
@@ -371,7 +419,7 @@ export function VoiceDesignPanel({ character, characters, lines, draft, actions,
             {tab === 'describe'
               ? <DescribeTab character={character} draft={draft} actions={actions} canGenerate={connected} generating={generating} testLines={testLines} nameOf={nameOf} onLockTake={lockTake} focusToken={focusToken} />
               : tab === 'upload'
-                ? <UploadTab character={character} onLockUpload={lockUpload} />
+                ? <UploadTab character={character} projectId={projectId} onLockUpload={lockUpload} onOpenSettings={onOpenSettings} />
                 : <VoiceLibraryTab character={character} canLock={connected} onLockLibraryVoice={lockLibraryVoice} onToast={onToast} refreshToken={libraryRefresh} />}
           </div>
         </>

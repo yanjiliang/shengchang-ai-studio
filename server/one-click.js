@@ -86,10 +86,11 @@ const DIRECTABILITY_RANK = { true: 0, null: 1, false: 2 };
 const directabilityRank = (voiceId) => DIRECTABILITY_RANK[String(voiceDirectability(voiceId))];
 
 // 返回 { narrator, cast }，元素为 { voiceId, gender, age }（demo 的元数据为 null）。
+const NO_PRESET_VOICES_PROVIDERS = new Set(['breeze', 'fish-audio', 'cosyvoice', 'indextts', 'openai-tts']);
 export function presetVoicesFor(provider, resourceId) {
-  // Breeze 没有预设音色：角色必须锁定参考音（一键成片会按声音描述自动设计），
-  // 绝不把演示/豆包音色 id 填进 voiceMap 再发给 Breeze。
-  if (provider === 'breeze') return null;
+  // Breeze / Fish Audio / CosyVoice / IndexTTS / OpenAI 兼容服务没有通用硬编码预设表：
+  // 绝不把演示/豆包音色 id 填进 voiceMap 再发给这些引擎。
+  if (NO_PRESET_VOICES_PROVIDERS.has(provider)) return null;
   const presets = provider === 'volcengine-api-key'
     ? PRESET_VOICES['volcengine-api-key'][resourceId] ?? null
     : PRESET_VOICES[provider] || PRESET_VOICES.demo;

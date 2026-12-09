@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { buildGenerationRequests, normalizeEmotionOff } from '../shared/generation-requests.mjs';
 import { publicConfig, readConfig, writeConfig } from './config-store.js';
-import { TTS_SLOT_FIELDS, applyTtsUpdate } from './tts-providers.js';
+import { TTS_SLOT_FIELDS, activeTtsSettings, applyTtsUpdate } from './tts-providers.js';
 import { archiveProject, createProject, deleteProjectPermanently, getProject, isVoiceFileReferenced, listPersistentTasks, listProjects, recordProjectExport, updateProject } from './database.js';
-import { designVoice, testSoundConnection, validateProviderConfig, validateSoundConfig } from './model-adapters.js';
+import { designVoice, testSoundConnection, testTtsConnection, validateProviderConfig, validateSoundConfig } from './model-adapters.js';
+import { redactAsrSecret, testAsrConnection, validateAsrConfig } from './asr-client.js';
 import { assertDialogueFilesPresent, ensureRuntime, exportSceneTimeline, extractPeaks, inspectProjectMedia, probeDuration, probeFfmpeg, renderScenePreview, runtimePaths, saveUploadedAsset } from './media-store.js';
 import { taskWithQueuePosition, cancelTask, enqueueGeneration, enqueueNovelAnalysis, enqueueOneClick, enqueueProjectExport, enqueueSoundGeneration, estimateBillableCharacters, estimateGeneration, getTask, kickTaskQueue, retryTask } from './task-manager.js';
 import { seedSampleProject } from './sample-project.js';
@@ -98,6 +99,7 @@ function mergeRedactedHeaders(incoming, saved, keepSaved = true) {
 const SAVED_SECRETS = [
   { secretField: 'llmApiKey', endpointField: 'llmEndpoint', same: sameLlmEndpoint },
   { secretField: 'sfxAccessKey', endpointField: 'sfxEndpoint' },
+  { secretField: 'asrApiKey', endpointField: 'asrEndpoint' },
 ];
 const SECRET_HEADERS = [
   { headersField: 'sfxCustomHeaders', endpointField: 'sfxEndpoint' },
@@ -154,6 +156,43 @@ app.post('/api/config/test-sfx', async (request, response) => {
   }
   try { response.json(await testSoundConnection(config)); }
   catch (error) { response.status(500).json({ ok: false, latencyMs: null, code: 'SFX_UPSTREAM', message: String(error.message || '测试连接失败').slice(0, 300), error: '测试连接失败' }); }
+});
+// 语音引擎连通性测试：复用按槽密钥沿用规则，本地校验失败 400 TTS_CONFIG_INVALID，上游结果 200。
+app.post('/api/config/test-tts', async (request, response) => {
+  let config;
+  const body = request.body || {};
+  try {
+    const current = await readConfig();
+    const { ttsProviders: _ignored, testVoiceId: _v, testText: _t, ...rest } = body;
+    const ttsUpdate = applyTtsUpdate(current, body, { currentPublic: publicConfig(current), preserveSecret: body.preserveSecret !== false });
+    const active = activeTtsSettings(ttsUpdate);
+    config = { ...current, ...rest, ...ttsUpdate, ...active };
+    validateProviderConfig(config);
+  } catch (error) {
+    return response.status(400).json({ ok: false, latencyMs: null, code: error.code || 'TTS_CONFIG_INVALID', message: error.message, ...(error.field ? { field: error.field } : {}), error: error.message });
+  }
+  try {
+    const result = await testTtsConnection(config, { voiceId: body.testVoiceId ?? body.voiceId, text: body.testText ?? body.text });
+    response.json(result);
+  } catch (error) {
+    const status = error.status === 400 || error.code === 'TTS_CONFIG_INVALID' ? 400 : 500;
+    response.status(status).json({ ok: false, latencyMs: null, code: error.code || 'TTS_UPSTREAM', message: String(error.message || '测试语音连接失败').slice(0, 300), ...(error.field ? { field: error.field } : {}), error: error.message || '测试语音连接失败' });
+  }
+});
+// 参考音自动转写（ASR）连通性测试：本地校验失败 400 ASR_CONFIG_INVALID，探测结果 200。
+app.post('/api/config/test-asr', async (request, response) => {
+  let config;
+  try {
+    const current = await readConfig();
+    const body = request.body || {};
+    const asrApiKey = resolveSavedSecret(body, current, { secretField: 'asrApiKey', endpointField: 'asrEndpoint' });
+    config = { ...current, ...body, asrApiKey };
+    validateAsrConfig(config);
+  } catch (error) {
+    return response.status(400).json({ ok: false, latencyMs: null, code: error.code || 'ASR_CONFIG_INVALID', message: error.message, ...(error.field ? { field: error.field } : {}), error: error.message });
+  }
+  try { response.json(await testAsrConnection(config)); }
+  catch (error) { response.status(500).json({ ok: false, latencyMs: null, code: 'ASR_UPSTREAM', message: redactAsrSecret(error.message || '测试转写服务失败', config.asrApiKey).slice(0, 300), error: '测试转写服务失败' }); }
 });
 app.get('/api/projects', (request, response) => {
   const includeArchived = request.query.includeArchived === '1' || request.query.includeArchived === 'true';

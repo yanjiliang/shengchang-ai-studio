@@ -9,8 +9,8 @@ const recorder = (payload = {}, status = 200) => {
   return { api, calls };
 };
 
-test('能力开关：解锁参考音与历史回退已开启，其余未实现能力保持关闭', () => {
-  assert.deepEqual(capabilities, { unlockReference: true, referenceHistory: true, undoRemix: false, takeTextOverride: false });
+test('能力开关：解锁参考音、历史回退与自动转写已开启，其余未实现能力保持关闭', () => {
+  assert.deepEqual(capabilities, { unlockReference: true, referenceHistory: true, transcribeReference: true, undoRemix: false, takeTextOverride: false });
 });
 
 test('参考音解锁 / 历史回退 / 声优库锁定 / 角色合并 / 声纹复检路径与参数', async () => {
@@ -143,4 +143,16 @@ test('0037：单句失败事件的 code / causeCode 传到前端', () => {
   assert.equal(job.code, 'BREEZE_UNREACHABLE');
   assert.equal(job.causeCode, 'BREEZE_TIMEOUT');
   assert.equal(job.remainingLineCount, 1);
+});
+
+test('路线 4：transcribeReference 发送 multipart FormData 并开启能力开关', async () => {
+  const { api, calls } = recorder({ transcript: '自动识别原话。', engine: 'breeze-mlx-whisper', durationMs: 11200, warnings: [] });
+  assert.equal(api.capabilities.transcribeReference, true);
+  const file = new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' });
+  const result = await api.transcribeReference('role_1', { projectId: 'p1', file, language: 'zh' });
+  assert.equal(result.transcript, '自动识别原话。');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/api/projects/p1/roles/role_1/voice-reference/transcribe');
+  assert.equal(calls[0].method, 'POST');
+  assert.ok(calls[0].body instanceof FormData);
 });

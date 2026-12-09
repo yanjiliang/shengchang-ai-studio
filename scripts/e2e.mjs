@@ -335,6 +335,18 @@ check('test-sfx demo returns playable preview', sfxDemoTest.status === 200 && sf
 const sfxBadTest = await call('/api/config/test-sfx', { method: 'POST', body: JSON.stringify({ sfxProvider: 'custom', sfxEndpoint: 'not-a-url', sfxCustomBodyTemplate: '{"prompt":"{{prompt}}"}' }) });
 check('test-sfx rejects invalid custom endpoint with 400 SFX_CONFIG_INVALID', sfxBadTest.status === 400 && sfxBadTest.payload.code === 'SFX_CONFIG_INVALID' && sfxBadTest.payload.field === 'sfxEndpoint', JSON.stringify(sfxBadTest.payload));
 
+// 16c. Track 4: multi-engine TTS test, per-slot config, ASR test & transcribe endpoint validation
+const ttsDemoTest = await call('/api/config/test-tts', { method: 'POST', body: JSON.stringify({ provider: 'demo' }) });
+check('test-tts demo returns playable preview', ttsDemoTest.status === 200 && ttsDemoTest.payload.ok === true && String(ttsDemoTest.payload.previewUrl || '').startsWith('data:audio/wav;base64,'), JSON.stringify(ttsDemoTest.payload));
+const ttsFishNeedKey = await call('/api/config/test-tts', { method: 'POST', body: JSON.stringify({ provider: 'fish-audio', endpoint: 'https://api.fish.audio/v1/tts', accessKey: '' }) });
+check('test-tts validates remote fish-audio requires API key', ttsFishNeedKey.status === 400 && ttsFishNeedKey.payload.code === 'TTS_CONFIG_INVALID' && ttsFishNeedKey.payload.field === 'accessKey', JSON.stringify(ttsFishNeedKey.payload));
+const cfgAfterSlots = await call('/api/config');
+check('publicConfig exposes expanded ttsProviders slots & ASR fields', cfgAfterSlots.status === 200 && ['fish-audio', 'cosyvoice', 'indextts', 'openai-tts'].every((id) => Boolean(cfgAfterSlots.payload.ttsProviders?.[id])) && cfgAfterSlots.payload.asrProvider === 'auto', JSON.stringify(Object.keys(cfgAfterSlots.payload.ttsProviders || {})));
+const asrBadTest = await call('/api/config/test-asr', { method: 'POST', body: JSON.stringify({ asrProvider: 'openai-whisper', asrEndpoint: 'not-a-url' }) });
+check('test-asr rejects invalid openai-whisper endpoint with 400 ASR_CONFIG_INVALID', asrBadTest.status === 400 && asrBadTest.payload.code === 'ASR_CONFIG_INVALID', JSON.stringify(asrBadTest.payload));
+const transcribeBadForm = await call(`/api/projects/${sampleProject.id}/roles/${sampleDetail.state.characters[0].id}/voice-reference/transcribe`, { method: 'POST', body: JSON.stringify({}) });
+check('voice-reference/transcribe rejects non-multipart with 400 REFERENCE_BAD_FORM', transcribeBadForm.status === 400 && transcribeBadForm.payload.code === 'REFERENCE_BAD_FORM', JSON.stringify(transcribeBadForm.payload));
+
 await call('/api/config', { method: 'PUT', body: JSON.stringify({ sfxProvider: 'custom', sfxEndpoint: `http://127.0.0.1:${fakeLlm.address().port}/invalid-sfx`, sfxCustomBodyTemplate: '{"prompt":"{{prompt}}"}' }) });
 const invalidSound = await call('/api/generate', { method: 'POST', body: JSON.stringify(defaultSoundInput) });
 const invalidResult = await waitForTask(invalidSound.payload.id);

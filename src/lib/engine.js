@@ -1,6 +1,9 @@
-import { TTS_UI_PRESETS } from '../../shared/tts-presets.mjs';
-// 配音引擎（本地 Breeze-TTS-2 / 豆包）的纯逻辑：识别当前引擎、Breeze 预设、
-// 用时估算、状态归一化。界面文案集中在这里，方便测试和统一用词（用「字」，不用「字符」）。
+import { TTS_ENGINE_CATALOG, TTS_UI_PRESETS, engineCatalogEntry } from '../../shared/tts-presets.mjs';
+// 配音引擎（本地 Breeze-TTS-2 / 豆包 / Fish Audio / CosyVoice / IndexTTS / OpenAI 兼容）的纯逻辑：
+// 识别当前引擎、预设、用时估算、状态归一化。界面文案集中在这里，方便测试和统一用词（用「字」，不用「字符」）。
+
+export { TTS_ENGINE_CATALOG };
+export const engineMeta = (provider) => engineCatalogEntry(provider);
 
 export const BREEZE_DEFAULT_BASE = 'http://127.0.0.1:4180';
 export const BREEZE_MODEL = 'breeze-tts-2';
@@ -17,23 +20,43 @@ export const BREEZE_RATIO = { low: 1.6, mid: 1.75, high: 1.85 };
 // 旧配置：原生 provider 'breeze' 之前用自定义 HTTP 接口接到本地 /voice_clone。
 const isLocalBreezeEndpoint = (endpoint) => /\/voice_clone\/?$/.test(String(endpoint || ''));
 
-// 'breeze' | 'doubao' | 'demo' | 'custom' | 'none'
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+export function isLoopbackUrl(endpoint) {
+  try { return LOOPBACK_HOSTS.has(new URL(String(endpoint || '').trim()).hostname.toLowerCase()); } catch { return false; }
+}
+
+const CLOUD_ASR_HOSTS = /(^|\.)(openai\.com|groq\.com|siliconflow\.cn|volces\.com|aliyuncs\.com)$/i;
+export function asrKeyRequired(endpoint) {
+  try { return CLOUD_ASR_HOSTS.test(new URL(String(endpoint || '').trim()).hostname); } catch { return false; }
+}
+
+// 'breeze' | 'doubao' | 'fish-audio' | 'cosyvoice' | 'indextts' | 'openai-tts' | 'demo' | 'custom' | 'none'
 export function engineOf(config) {
   if (!config || config.provider === 'unavailable') return 'none';
   if (config.provider === 'breeze' || config.engine === 'breeze') return 'breeze';
   if (config.provider === 'custom' && (config.model === BREEZE_MODEL || isLocalBreezeEndpoint(config.endpoint))) return 'breeze';
   if (config.provider === 'volcengine-api-key') return 'doubao';
+  if (['fish-audio', 'cosyvoice', 'indextts', 'openai-tts'].includes(config.provider)) return config.provider;
   if (config.provider === 'demo') return 'demo';
   return 'custom';
 }
 
 export const isBreeze = (config) => engineOf(config) === 'breeze';
-// 0006 的计费界面（计费字数、复用缓存不计费、预计扣费）只对按字计费的引擎有意义。
-export const showsBilling = (config) => !isBreeze(config);
+export const isLocalEngine = (config) => ['breeze', 'cosyvoice', 'indextts', 'demo'].includes(engineOf(config));
+// 0006 的计费界面（计费字数、复用缓存不计费、预计扣费）只对按字计费的引擎有意义；本地自托管引擎不显示扣费。
+export const showsBilling = (config) => !['breeze', 'cosyvoice', 'indextts'].includes(engineOf(config));
 // 「可导演」只针对豆包。
 export const showsDirectable = (config) => engineOf(config) === 'doubao';
-// Breeze 不需要 API Key；豆包和自定义接口需要。
-export const needsCredential = (config) => !['demo', 'breeze', 'none'].includes(engineOf(config));
+// 本地引擎（Breeze / CosyVoice / IndexTTS / Demo）及本地 loopback 地址不需要 API Key；云端豆包 / Fish Audio / OpenAI 兼容 / 自定义需要。
+export function needsCredential(config) {
+  const kind = engineOf(config);
+  if (['demo', 'breeze', 'cosyvoice', 'indextts', 'none'].includes(kind)) return false;
+  if (kind === 'fish-audio' || kind === 'openai-tts') {
+    const endpoint = String(config?.endpoint || '').trim() || TTS_UI_PRESETS[kind]?.endpoint || '';
+    return !isLoopbackUrl(endpoint);
+  }
+  return true;
+}
 
 // 原生 Breeze 预设（openapi PublicConfig：provider 'breeze' + breezeEndpoint）。
 // 豆包的 endpoint / accessKey 是独立字段，切到 Breeze 不覆盖，切回豆包只改 provider。
@@ -109,14 +132,23 @@ export function breezeEstimateText(estimate) {
   return { main: `本地 Breeze · 预计用时${range}`, note: `按 ${low === high ? low : `${low}–${high}`} 字估算；${BREEZE_TIME_NOTE}。${BREEZE_LICENSE_NOTE}` };
 }
 
-// 单句（重渲这句）：Breeze 显示用时，豆包显示约 N 字（Design：text.length，含标点）。
+// 单句（重渲这句）：Breeze 显示用时，本地开源引擎标不计费，豆包显示约 N 字（Design：text.length，含标点）。
 export function lineCostText(line, config) {
   const chars = String(line?.text || '').length;
-  if (isBreeze(config)) {
+  const kind = engineOf(config);
+  if (kind === 'breeze') {
     const range = breezeGenerationSeconds({ text: line?.text });
     return { main: `本地 Breeze · 预计用时${formatSecondsRange(range.low, range.high)}`, note: `${BREEZE_TIME_NOTE}；不计费` };
   }
-  if (engineOf(config) === 'demo') return { main: '离线演示引擎 · 免费', note: '' };
+  if (kind === 'cosyvoice' || kind === 'indextts') {
+    const meta = engineCatalogEntry(kind);
+    return { main: `本地 ${meta.shortName} · 不按字计费`, note: `${meta.badge}，共 ${chars} 字` };
+  }
+  if (kind === 'demo') return { main: '离线演示引擎 · 免费', note: '' };
+  if (kind === 'fish-audio' || kind === 'openai-tts' || kind === 'custom') {
+    const meta = engineCatalogEntry(kind);
+    return { main: `约 ${chars} 字`, note: `使用 ${meta.shortName}，按对应服务计费（自建本地不计费）` };
+  }
   return { main: `约 ${chars} 字`, note: '按台词字数估算，以火山控制台扣费为准' };
 }
 

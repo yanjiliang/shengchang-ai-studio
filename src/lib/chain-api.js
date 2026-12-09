@@ -7,9 +7,9 @@ export class ApiError extends Error {
   constructor(message, status, payload) { super(message); this.status = status; this.payload = payload; this.code = payload?.code || ''; }
 }
 
-// 服务端能力开关：unlockReference / referenceHistory 已实现并接入 openapi；
+// 服务端能力开关：unlockReference / referenceHistory / transcribeReference 已实现并接入 openapi；
 // undoRemix / takeTextOverride 仍为前端占位。
-export const capabilities = Object.freeze({ unlockReference: true, referenceHistory: true, undoRemix: false, takeTextOverride: false });
+export const capabilities = Object.freeze({ unlockReference: true, referenceHistory: true, transcribeReference: true, undoRemix: false, takeTextOverride: false });
 
 const enc = encodeURIComponent;
 const finalStatus = (status) => ['cancelled', 'completed', 'failed'].includes(status);
@@ -114,6 +114,12 @@ export function createChainApi({ fetchImpl = (...args) => globalThis.fetch(...ar
       form.append('file', file); form.append('transcript', transcript);
       if (description) form.append('description', description);
       return normalizeReference(await request(`${role(projectId, roleId)}/voice-reference`, { method: 'POST', body: form }));
+    },
+    transcribeReference: async (roleId, { projectId, file, language = '' }) => {
+      const form = new FormData();
+      form.append('file', file);
+      if (language) form.append('language', language);
+      return request(`${role(projectId, roleId)}/voice-reference/transcribe`, { method: 'POST', body: form });
     },
     unlockReference: (roleId, { projectId }) => request(`${role(projectId, roleId)}/voice-reference`, { method: 'DELETE' }),
     referenceHistory: (roleId, { projectId }) => request(`${role(projectId, roleId)}/voice-reference/history`),

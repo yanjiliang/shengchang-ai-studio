@@ -10,20 +10,22 @@ import { REFERENCE_STABLE_MIN_SECONDS } from '../shared/reference-transcript.mjs
 import { readConfig } from './config-store.js';
 import { getVoiceLibraryItem } from './database.js';
 import { breezeHealth, BreezeError } from './breeze.js';
+import { AsrError, transcodeForAsr, transcribeAudio } from './asr-client.js';
 import { enqueueVoiceDesign } from './task-manager.js';
 import { laneFor } from './breeze-lane.js';
 import { findTake } from './voice-design.js';
 import { extractVoicePitchFromFile } from './voice-drift.js';
 import {
-  REFERENCE_MAX_BYTES, ReferenceError, listReferenceHistory, lockReference,
+  REFERENCE_MAX_BYTES, REFERENCE_MAX_SECONDS, REFERENCE_RECOMMENDED_MIN_SECONDS,
+  ReferenceError, TRANSCRIPT_MAX_CHARS, listReferenceHistory, lockReference,
   referenceFilePath, referenceImpact, relockReference, requireProjectRole,
   setReferencePitch, transcodeToMonoWav, unlockReference, validateTranscript,
   validateUploadFile,
 } from './voice-references.js';
 
 export function sendError(response, error, next) {
-  if (error instanceof ReferenceError || error instanceof BreezeError || (error?.code && Number.isInteger(error.status))) {
-    return response.status(error.status || 400).json({ error: error.message, code: error.code || '', ...(error.rule ? { rule: error.rule } : {}), ...(error.details || {}) });
+  if (error instanceof ReferenceError || error instanceof BreezeError || error instanceof AsrError || (error?.code && Number.isInteger(error.status))) {
+    return response.status(error.status || 400).json({ error: error.message, code: error.code || '', ...(error.rule ? { rule: error.rule } : {}), ...(error.field ? { field: error.field } : {}), ...(error.details || {}) });
   }
   return next(error);
 }
@@ -174,9 +176,47 @@ export function registerBreezeRoutes(app) {
     } catch (error) { sendError(response, error, next); }
   });
 
-  // 自动转写（ASR）暂未实现：上传时请手动填写参考文本。
-  app.post(`${ROLE_BASE}/voice-reference/transcribe`, (_request, response) => {
-    response.status(501).json({ error: '自动转写尚未实现，请手动填写参考文本', code: 'ASR_NOT_IMPLEMENTED' });
+  // 本地 / OpenAI 兼容自动转写（ASR）：上传参考录音后自动识别逐字原话。
+  app.post(`${ROLE_BASE}/voice-reference/transcribe`, receiveMultipart, async (request, response, next) => {
+    try {
+      const { projectId, roleId } = request.params;
+      requireProjectRole(projectId, roleId);
+      if (!request.is('multipart/form-data')) {
+        throw new ReferenceError('自动转写需要 multipart/form-data 上传录音文件', { status: 400, code: 'REFERENCE_BAD_FORM', rule: 'form' });
+      }
+      const form = await parseMultipart(request);
+      const file = form.get('file');
+      validateUploadFile(file);
+      const language = String(form.get('language') ?? '').trim();
+      const rawBuffer = Buffer.from(await file.arrayBuffer());
+      const { wav, durationMs } = await transcodeForAsr(rawBuffer);
+      const warnings = Number.isFinite(durationMs) && durationMs > 0 && durationMs < REFERENCE_RECOMMENDED_MIN_SECONDS * 1000
+        ? [{
+          code: 'REFERENCE_SHORT',
+          message: `参考音频 ${(durationMs / 1000).toFixed(1)} 秒，短于推荐的 ${REFERENCE_RECOMMENDED_MIN_SECONDS}–${REFERENCE_MAX_SECONDS} 秒`,
+          durationMs,
+          recommendedMinSeconds: REFERENCE_RECOMMENDED_MIN_SECONDS,
+          recommendedMaxSeconds: REFERENCE_MAX_SECONDS,
+        }]
+        : [];
+      const config = await readConfig();
+      const result = await transcribeAudio(config, {
+        wavBuffer: wav,
+        filename: file.name || 'reference.wav',
+        language: language || config.asrLanguage || 'zh',
+        maxChars: TRANSCRIPT_MAX_CHARS,
+      });
+      response.json({
+        transcript: result.transcript,
+        language: result.language,
+        durationMs,
+        engine: result.engine,
+        model: result.model,
+        latencyMs: result.latencyMs,
+        truncated: result.truncated,
+        warnings,
+      });
+    } catch (error) { sendError(response, error, next); }
   });
 }
 

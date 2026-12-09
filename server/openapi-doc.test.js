@@ -34,7 +34,7 @@ test('服务端抛出的错误码都在 ErrorCode 枚举里', () => {
   assert.ok(warningStart > 0 && warningBlock.includes('REFERENCE_SHORT'), '找不到 WarningCode 枚举');
   // 警告码（warnings[].code）和错误码一样要有文档，记在 WarningCode 里。
   const documented = new Set([...`${enumBlock}\n${warningBlock}`.matchAll(/^ {8}- ([A-Z_]+)/gm)].map((match) => match[1]));
-  const sources = ['breeze.js', 'breeze-routes.js', 'production-routes.js', 'line-takes.js', 'voice-references.js', 'voice-design.js', 'one-click.js'].map((file) => read(`./${file}`)).join('\n');
+  const sources = ['asr-client.js', 'breeze.js', 'breeze-routes.js', 'production-routes.js', 'line-takes.js', 'voice-references.js', 'voice-design.js', 'one-click.js'].map((file) => read(`./${file}`)).join('\n');
   const thrown = new Set([...sources.matchAll(/code(?:: |\s*=\s*)'([A-Z][A-Z_]{3,})'/g), ...sources.matchAll(/httpError\(\d{3}, '([A-Z_]+)'/g)].map((match) => match[1]));
   thrown.delete('TASK_CANCELLED'); // 内部控制流，不会出现在 HTTP 响应里
   for (const code of thrown) assert.ok(documented.has(code), `${code} 不在 openapi.yaml 的 ErrorCode 里`);

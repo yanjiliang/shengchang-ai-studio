@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { pickAssetForEvent, recommendForEvent } from './asset-recommend.js';
 
 const CANDIDATES = [
@@ -96,4 +97,29 @@ test('自动选材：项目自导入素材与已生成的同描述素材直接�
   assert.equal(pickAssetForEvent({ line: { type: 'sfx', text: '纸页撕裂——贬书被扯成两半' }, candidates: projectAssets })?.id, 'gen-paper');
   // 没有 url 的候选绝不能自动绑定。
   assert.equal(pickAssetForEvent({ line: { type: 'sfx', text: '拔剑' }, candidates: [projectAssets[2]] }), null);
+});
+
+test('内置 60 条电影感素材库：多题材（古风/武侠/悬疑/都市/科幻）精准命中且不误绑', () => {
+  const manifest = JSON.parse(readFileSync(new URL('./builtin-assets/manifest.json', import.meta.url), 'utf8'));
+  const items = manifest.assets || [];
+  assert.equal(items.length, 60, '内置素材库应为 60 条');
+  assert.equal(items.filter((item) => item.type === 'ambient').length, 20);
+  assert.equal(items.filter((item) => item.type === 'sfx').length, 26);
+  assert.equal(items.filter((item) => item.type === 'music').length, 14);
+  const candidates = items.map((item) => ({
+    ...item,
+    id: `builtin-${item.id}`,
+    url: `/media/builtin-${item.id}.mp3`,
+    source: 'builtin',
+  }));
+
+  assert.equal(pickAssetForEvent({ line: { type: 'sfx', text: '他反手拔剑出鞘，寒光映雪' }, candidates })?.id, 'builtin-sfx-sword-draw');
+  assert.equal(pickAssetForEvent({ line: { type: 'sfx', text: '远处马蹄疾驰而来' }, candidates })?.id, 'builtin-sfx-horse-gallop');
+  assert.equal(pickAssetForEvent({ line: { type: 'ambient', text: '竹林风起，竹叶沙沙作响' }, candidates })?.id, 'builtin-ambient-bamboo-wind');
+  assert.equal(pickAssetForEvent({ line: { type: 'sfx', text: '桌上手机来电铃声响起' }, candidates })?.id, 'builtin-sfx-phone-ring');
+  assert.equal(pickAssetForEvent({ line: { type: 'music', text: '古筝清越，山水意境' }, candidates })?.id, 'builtin-music-guzheng-serene');
+  assert.equal(pickAssetForEvent({ line: { type: 'music', text: '战鼓擂动，铁骑冲锋' }, candidates })?.id, 'builtin-music-war-drums');
+  assert.equal(pickAssetForEvent({ line: { type: 'ambient', text: '太空舰桥引擎低鸣' }, candidates })?.id, 'builtin-ambient-spaceship-hum');
+  // 保持严谨：无对应素材的事件（纸页撕裂）依然绝不硬凑
+  assert.equal(pickAssetForEvent({ line: { type: 'sfx', text: '纸页撕裂——贬书被扯成两半' }, candidates }), null);
 });

@@ -9,13 +9,15 @@ Endpoints (JSON in, audio/wav out; errors are non-200 text/plain):
   POST /voice_direction {text, instruction, ref_audio | voiceId, ref_text, cfg_scale=4, seed=42}
   POST /tts             {text, voiceId, [instruction] | emotion, subtext, speed, [emotionScale], [pauseBackstop], [rawName]}  (声场 custom adapter)
                         pause backstop default on (env BREEZE_PAUSE_BACKSTOP=0 to disable; request pauseBackstop overrides)
+  POST /transcribe      {wav_base64 | wav_path, [language], [model]}  optional local MLX-Whisper ASR
 ref_audio = absolute path on this machine or base64 WAV.
 
 Env: BREEZE_MODEL_DIR (alias BREEZE_MODEL; default ./models/Breeze-TTS-2-mlx), BREEZE_PORT (default 4180),
-     BREEZE_SEED (42), BREEZE_CFG (4), BREEZE_STABLE_CLAUSE (0), BREEZE_PAUSE_BACKSTOP (1), BREEZE_RAW_DIR (unset).
+     BREEZE_SEED (42), BREEZE_CFG (4), BREEZE_STABLE_CLAUSE (0), BREEZE_PAUSE_BACKSTOP (1), BREEZE_RAW_DIR (unset),
+     BREEZE_ASR_MODEL (default mlx-community/whisper-large-v3-turbo).
 Requires Apple Silicon (MLX / Metal). Weights are NOT in this repo: see INSTALL / README 「安装 Breeze」.
 """
-import base64, io, json, os, re, tempfile, threading, time
+import base64, importlib.util, io, json, os, re, tempfile, threading, time
 from pathlib import Path
 import numpy as np, soundfile as sf, psutil
 import mlx.core as mx
@@ -32,6 +34,7 @@ DEFAULT_CFG = float(os.environ.get("BREEZE_CFG", "4"))
 STABLE_CLAUSE = os.environ.get("BREEZE_STABLE_CLAUSE", "0") == "1"
 BACKSTOP_DEFAULT = os.environ.get("BREEZE_PAUSE_BACKSTOP", "1") != "0"
 RAW_DIR = os.environ.get("BREEZE_RAW_DIR")  # optional: save pre-backstop audio here for diagnostics
+ASR_MODEL = os.environ.get("BREEZE_ASR_MODEL", "mlx-community/whisper-large-v3-turbo")
 SIL_DB, FRAME = -40.0, 240  # 10 ms frames @ 24 kHz
 LOG = open(ROOT / "logs" / "requests.jsonl", "a", buffering=1)
 
@@ -160,9 +163,61 @@ def handle(fn):
         except Exception as e: stats["errors"] += 1; return PlainTextResponse(f"{type(e).__name__}: {e}", status_code=500)
     return w
 
+def _asr_backend():
+    if importlib.util.find_spec("mlx_whisper") is not None:
+        return "mlx-whisper"
+    if importlib.util.find_spec("mlx_audio.stt") is not None:
+        return "mlx-audio-stt"
+    return None
+
+def _transcribe_file(wav_path, language=None, model_name=None):
+    backend = _asr_backend()
+    if not backend:
+        return None
+    target_model = (model_name or ASR_MODEL).strip() or ASR_MODEL
+    t = time.time()
+    with lock:
+        if backend == "mlx-whisper":
+            import mlx_whisper
+            kwargs = {"path_or_hf_repo": target_model}
+            if language and language != "auto":
+                kwargs["language"] = language
+            result = mlx_whisper.transcribe(wav_path, **kwargs)
+            text = (result.get("text") if isinstance(result, dict) else str(result or "")).strip()
+            detected_lang = (result.get("language") if isinstance(result, dict) else None) or language or "zh"
+        else:
+            from mlx_audio.stt.generate import generate_transcription
+            kwargs = {"model": target_model, "audio": wav_path}
+            if language and language != "auto":
+                kwargs["language"] = language
+            result = generate_transcription(**kwargs)
+            text = str(getattr(result, "text", result) or "").strip()
+            detected_lang = getattr(result, "language", None) or language or "zh"
+    return {
+        "ok": True,
+        "text": text,
+        "language": detected_lang,
+        "model": target_model,
+        "engine": f"breeze-{backend}",
+        "gen_s": round(time.time() - t, 2),
+    }
+
 @app.get("/health")
 def health():
-    return JSONResponse({"ok": True, "model": MODEL_DIR, "runtime": "mlx-audio", "pause_backstop_default": BACKSTOP_DEFAULT, "device": str(mx.default_device()), "load_seconds": LOAD_SECS, "voices": sorted(p.stem for p in VOICES.glob("*.wav")), **stats})
+    backend = _asr_backend()
+    return JSONResponse({
+        "ok": True,
+        "model": MODEL_DIR,
+        "runtime": "mlx-audio",
+        "pause_backstop_default": BACKSTOP_DEFAULT,
+        "device": str(mx.default_device()),
+        "load_seconds": LOAD_SECS,
+        "voices": sorted(p.stem for p in VOICES.glob("*.wav")),
+        "asr_available": bool(backend),
+        "asr_backend": backend,
+        "asr_model": ASR_MODEL,
+        **stats,
+    })
 
 @app.get("/voices")
 def voices():
@@ -186,6 +241,49 @@ def _tts(b):
     ins = str(b["instruction"]).strip()[:300] if b.get("instruction") is not None else voice_instruction(b.get("emotion"), b.get("emotionScale"), b.get("speed"), b.get("subtext"))
     return synth("tts_direction" if ins else "tts_clone", b.get("text"), instruct=ins or None, ref=resolve_ref({"voiceId": b["voiceId"]}), cfg=b.get("cfg_scale"), seed=b.get("seed"), meta={"voiceId": b["voiceId"], **({"rawName": re.sub(r"[^A-Za-z0-9_.-]", "", str(b["rawName"]))} if b.get("rawName") else {})}, backstop=BACKSTOP_DEFAULT if b.get("pauseBackstop") is None else bool(b.get("pauseBackstop")))
 app.post("/tts")(handle(_tts))
+
+@app.post("/transcribe")
+async def transcribe(req: Request):
+    if not _asr_backend():
+        return PlainTextResponse("MLX-Whisper not installed in Breeze venv (install mlx-whisper and restart)", status_code=501)
+    tmp_path = None
+    try:
+        ctype = req.headers.get("content-type", "")
+        if "multipart/form-data" in ctype:
+            form = await req.form()
+            upload = form.get("file")
+            if upload is None:
+                raise Bad("file field required")
+            raw = await upload.read()
+            language = str(form.get("language") or "").strip() or None
+            model_name = str(form.get("model") or "").strip() or None
+            f = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+            f.write(raw); f.close(); tmp_path = f.name
+            target = tmp_path
+        else:
+            b = await body_of(req)
+            language = str(b.get("language") or "").strip() or None
+            model_name = str(b.get("model") or "").strip() or None
+            if b.get("wav_base64"):
+                f = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+                f.write(base64.b64decode(b["wav_base64"])); f.close(); tmp_path = f.name
+                target = tmp_path
+            elif b.get("wav_path") and os.path.exists(b["wav_path"]):
+                target = b["wav_path"]
+            else:
+                raise Bad("wav_base64 or existing wav_path required")
+        out = _transcribe_file(target, language=language, model_name=model_name)
+        return JSONResponse(out)
+    except Bad as e:
+        stats["errors"] += 1
+        return PlainTextResponse(str(e), status_code=400)
+    except Exception as e:
+        stats["errors"] += 1
+        return PlainTextResponse(f"{type(e).__name__}: {e}", status_code=500)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try: os.unlink(tmp_path)
+            except OSError: pass
 
 if __name__ == "__main__":
     import uvicorn

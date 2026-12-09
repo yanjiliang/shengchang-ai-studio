@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { buildGenerationRequests, normalizeEmotionOff } from '../shared/generation-requests.mjs';
 import { publicConfig, readConfig, writeConfig } from './config-store.js';
-import { TTS_SLOT_FIELDS, applyTtsUpdate } from './tts-providers.js';
-import { archiveProject, createProject, getProject, listPersistentTasks, listProjects, updateProject } from './database.js';
-import { designVoice, validateProviderConfig, validateSoundConfig } from './model-adapters.js';
+import { TTS_SLOT_FIELDS, activeTtsSettings, applyTtsUpdate } from './tts-providers.js';
+import { archiveProject, createProject, deleteProjectPermanently, getProject, isVoiceFileReferenced, listPersistentTasks, listProjects, recordProjectExport, updateProject } from './database.js';
+import { designVoice, testSoundConnection, testTtsConnection, validateProviderConfig, validateSoundConfig } from './model-adapters.js';
+import { redactAsrSecret, testAsrConnection, validateAsrConfig } from './asr-client.js';
 import { assertDialogueFilesPresent, ensureRuntime, exportSceneTimeline, extractPeaks, inspectProjectMedia, probeDuration, probeFfmpeg, renderScenePreview, runtimePaths, saveUploadedAsset } from './media-store.js';
 import { taskWithQueuePosition, cancelTask, enqueueGeneration, enqueueNovelAnalysis, enqueueOneClick, enqueueProjectExport, enqueueSoundGeneration, estimateBillableCharacters, estimateGeneration, getTask, kickTaskQueue, retryTask } from './task-manager.js';
 import { seedSampleProject } from './sample-project.js';
@@ -20,6 +21,11 @@ import { registerBookImportRoutes } from './book-import-routes.js';
 import { isSoundEvent, oneClickMissingVoiceRoles, planBreezeAutoCasting, planSoundAssets, voiceNotReadyError } from './one-click.js';
 import { annotateStaleness, generationVoiceMap, needsGenerationPredicate, staleLineCount } from './voice-references.js';
 import { registerProductionRoutes } from './production-routes.js';
+import { registerProjectManagementRoutes } from './project-management-routes.js';
+import { registerVoiceLibraryRoutes } from './voice-library-routes.js';
+import { registerPublishRoutes } from './publish-routes.js';
+import { writeSidecarSubtitles } from './publish-export.js';
+import { purgeProjectExportFiles } from './storage-manager.js';
 
 const PORT = Number(process.env.SHENGCHANG_API_PORT || 4174);
 // Default binds loopback only. Docker sets SHENGCHANG_BIND_HOST=0.0.0.0 because
@@ -95,6 +101,7 @@ function mergeRedactedHeaders(incoming, saved, keepSaved = true) {
 const SAVED_SECRETS = [
   { secretField: 'llmApiKey', endpointField: 'llmEndpoint', same: sameLlmEndpoint },
   { secretField: 'sfxAccessKey', endpointField: 'sfxEndpoint' },
+  { secretField: 'asrApiKey', endpointField: 'asrEndpoint' },
 ];
 const SECRET_HEADERS = [
   { headersField: 'sfxCustomHeaders', endpointField: 'sfxEndpoint' },
@@ -132,7 +139,67 @@ app.post('/api/config/test-llm', async (request, response) => {
   try { response.json(await testLlm(config)); }
   catch (error) { response.status(500).json({ ok: false, latencyMs: null, code: 'LLM_UPSTREAM', message: redactLlmSecret(error.message, config.llmApiKey).slice(0, 300), error: '测试连接失败' }); }
 });
-app.get('/api/projects', (_request, response) => response.json({ projects: listProjects() }));
+// 音效与音乐服务连通性测试：与 /api/config/test-llm 同口径，本地校验失败 400 SFX_CONFIG_INVALID，上游失败 200 ok:false。
+app.post('/api/config/test-sfx', async (request, response) => {
+  let config;
+  try {
+    const current = await readConfig();
+    const body = request.body || {};
+    const endpoint = body.sfxEndpoint === undefined ? current.sfxEndpoint : body.sfxEndpoint;
+    const sameUrl = sameEndpoint(endpoint, current.sfxEndpoint);
+    const sfxAccessKey = resolveSavedSecret(body, current, { secretField: 'sfxAccessKey', endpointField: 'sfxEndpoint' });
+    const sfxCustomHeaders = String(body.sfxCustomHeaders ?? '').includes('__SAVED_SECRET__')
+      ? mergeRedactedHeaders(body.sfxCustomHeaders, current.sfxCustomHeaders, sameUrl)
+      : (body.sfxCustomHeaders ?? current.sfxCustomHeaders);
+    config = { ...current, ...body, sfxAccessKey, sfxCustomHeaders };
+    validateSoundConfig(config);
+  } catch (error) {
+    return response.status(400).json({ ok: false, latencyMs: null, code: error.code || 'SFX_CONFIG_INVALID', message: error.message, ...(error.field ? { field: error.field } : {}), error: error.message });
+  }
+  try { response.json(await testSoundConnection(config)); }
+  catch (error) { response.status(500).json({ ok: false, latencyMs: null, code: 'SFX_UPSTREAM', message: String(error.message || '测试连接失败').slice(0, 300), error: '测试连接失败' }); }
+});
+// 语音引擎连通性测试：复用按槽密钥沿用规则，本地校验失败 400 TTS_CONFIG_INVALID，上游结果 200。
+app.post('/api/config/test-tts', async (request, response) => {
+  let config;
+  const body = request.body || {};
+  try {
+    const current = await readConfig();
+    const { ttsProviders: _ignored, testVoiceId: _v, testText: _t, ...rest } = body;
+    const ttsUpdate = applyTtsUpdate(current, body, { currentPublic: publicConfig(current), preserveSecret: body.preserveSecret !== false });
+    const active = activeTtsSettings(ttsUpdate);
+    config = { ...current, ...rest, ...ttsUpdate, ...active };
+    validateProviderConfig(config);
+  } catch (error) {
+    return response.status(400).json({ ok: false, latencyMs: null, code: error.code || 'TTS_CONFIG_INVALID', message: error.message, ...(error.field ? { field: error.field } : {}), error: error.message });
+  }
+  try {
+    const result = await testTtsConnection(config, { voiceId: body.testVoiceId ?? body.voiceId, text: body.testText ?? body.text });
+    response.json(result);
+  } catch (error) {
+    const status = error.status === 400 || error.code === 'TTS_CONFIG_INVALID' ? 400 : 500;
+    response.status(status).json({ ok: false, latencyMs: null, code: error.code || 'TTS_UPSTREAM', message: String(error.message || '测试语音连接失败').slice(0, 300), ...(error.field ? { field: error.field } : {}), error: error.message || '测试语音连接失败' });
+  }
+});
+// 参考音自动转写（ASR）连通性测试：本地校验失败 400 ASR_CONFIG_INVALID，探测结果 200。
+app.post('/api/config/test-asr', async (request, response) => {
+  let config;
+  try {
+    const current = await readConfig();
+    const body = request.body || {};
+    const asrApiKey = resolveSavedSecret(body, current, { secretField: 'asrApiKey', endpointField: 'asrEndpoint' });
+    config = { ...current, ...body, asrApiKey };
+    validateAsrConfig(config);
+  } catch (error) {
+    return response.status(400).json({ ok: false, latencyMs: null, code: error.code || 'ASR_CONFIG_INVALID', message: error.message, ...(error.field ? { field: error.field } : {}), error: error.message });
+  }
+  try { response.json(await testAsrConnection(config)); }
+  catch (error) { response.status(500).json({ ok: false, latencyMs: null, code: 'ASR_UPSTREAM', message: redactAsrSecret(error.message || '测试转写服务失败', config.asrApiKey).slice(0, 300), error: '测试转写服务失败' }); }
+});
+app.get('/api/projects', (request, response) => {
+  const includeArchived = request.query.includeArchived === '1' || request.query.includeArchived === 'true';
+  response.json({ projects: listProjects({ includeArchived }) });
+});
 app.post('/api/projects', (request, response, next) => {
   try { response.status(201).json(createProject({ name: request.body.name, genre: request.body.genre })); } catch (error) { next(error); }
 });
@@ -154,8 +221,17 @@ app.put('/api/projects/:projectId', async (request, response, next) => {
     response.json(annotateStaleness(await readConfig(), saved));
   } catch (error) { next(error); }
 });
-app.delete('/api/projects/:projectId', (request, response, next) => {
-  try { archiveProject(request.params.projectId); response.json({ ok: true }); } catch (error) { next(error); }
+app.delete('/api/projects/:projectId', async (request, response, next) => {
+  try {
+    const permanent = request.query.permanent === '1' || request.query.permanent === 'true';
+    if (permanent) {
+      deleteProjectPermanently(request.params.projectId);
+      const purged = await purgeProjectExportFiles(request.params.projectId).catch(() => ({ deleted: 0, freedBytes: 0 }));
+      return response.json({ ok: true, permanent: true, deletedExportFiles: purged.deleted, freedBytes: purged.freedBytes });
+    }
+    archiveProject(request.params.projectId);
+    response.json({ ok: true, permanent: false });
+  } catch (error) { sendError(response, error, next); }
 });
 app.post('/api/projects/:projectId/analyze', (request, response, next) => {
   try {
@@ -194,8 +270,44 @@ app.post('/api/projects/:projectId/export-scene', async (request, response, next
     if (report?.invalidFileCount) throw new Error(`场景含 ${report.invalidFileCount} 个无法解码的音频文件，请重新生成或重新绑定后再导出`);
     const config = await readConfig();
     const exported = await exportSceneTimeline({ projectId: project.id, scene, targetLufs: config.targetLufs });
+    const stale = staleLineCount(config, project, { sceneIds: [scene.id] });
+    try {
+      const baseName = String(exported.name || '').replace(/\.[^.]+$/, '');
+      const publish = project.state?.publishSettings || {};
+      const sidecars = await writeSidecarSubtitles({
+        project,
+        timeline: exported,
+        baseName,
+        title: `${project.name} · ${scene.title || `场景 ${scene.number || ''}`}`,
+        artist: publish.author || '声场',
+        album: project.name,
+        includeSpeaker: publish.includeSpeaker !== false,
+      });
+      if (sidecars.srtUrl) exported.srtUrl = sidecars.srtUrl;
+      if (sidecars.lrcUrl) exported.lrcUrl = sidecars.lrcUrl;
+    } catch { /* subtitle sidecar is best-effort */ }
+    try {
+      recordProjectExport({
+        projectId: project.id,
+        scope: 'scene',
+        format: 'mp3',
+        sceneId: scene.id,
+        title: scene.title || `场景 ${scene.number || ''}`,
+        filename: exported.name,
+        url: exported.url,
+        srtUrl: exported.srtUrl || '',
+        lrcUrl: exported.lrcUrl || '',
+        durationMs: exported.durationMs,
+        sceneCount: 1,
+        trackCount: exported.trackCount || 0,
+        sizeBytes: exported.sizeBytes || 0,
+        lufs: exported.lufs ?? null,
+        targetLufs: exported.targetLufs ?? config.targetLufs ?? null,
+        staleLineCount: stale,
+      });
+    } catch { /* export history write is best-effort */ }
     // staleLineCount：本场里音频已过期（进入导出的是旧音频）的对白句数。
-    response.json({ ...exported, staleLineCount: staleLineCount(config, project, { sceneIds: [scene.id] }) });
+    response.json({ ...exported, staleLineCount: stale });
   } catch (error) { next(error); }
 });
 app.post('/api/projects/:projectId/preview-scene', async (request, response, next) => {
@@ -213,9 +325,18 @@ app.post('/api/projects/:projectId/preview-scene', async (request, response, nex
 });
 app.post('/api/projects/:projectId/export-episode', (request, response, next) => {
   try {
-    if (!getProject(request.params.projectId)) throw new Error('项目不存在');
-    response.status(202).json(enqueueProjectExport({ projectId: request.params.projectId }));
-  } catch (error) { next(error); }
+    const project = getProject(request.params.projectId);
+    if (!project) return sendError(response, Object.assign(new Error('项目不存在'), { status: 404, code: 'PROJECT_NOT_FOUND' }), next);
+    const body = request.body || {};
+    const episodeId = typeof body.episodeId === 'string' && body.episodeId.trim() ? body.episodeId.trim() : '';
+    const sceneIds = Array.isArray(body.sceneIds) && body.sceneIds.length ? body.sceneIds.map(String) : null;
+    if (episodeId) {
+      const episode = (project.state.episodes || []).find((item) => item.id === episodeId);
+      if (!episode) return sendError(response, Object.assign(new Error('分集不存在'), { status: 404, code: 'EPISODE_NOT_FOUND' }), next);
+      if (!episode.sceneIds?.length) return sendError(response, Object.assign(new Error('该分集还没有分配场景'), { status: 400, code: 'EPISODE_EMPTY' }), next);
+    }
+    response.status(202).json(enqueueProjectExport({ projectId: project.id, episodeId, sceneIds }));
+  } catch (error) { sendError(response, error, next); }
 });
 // One-click pre-flight + enqueue (design B3 endpoint guards): 409 on a live
 // run, 400 when there is nothing to make an episode from, provider validation
@@ -382,7 +503,7 @@ app.delete('/api/assets', async (request, response, next) => {
     const filename = path.basename(url);
     if (!url.startsWith('/media/') || !filename || filename.includes('..')) throw new Error('无效的素材地址');
     if (filename.startsWith('builtin-')) throw new Error('内置素材属于共享资源，不可删除');
-    const referenced = listProjects().some((summary) => {
+    const referenced = isVoiceFileReferenced(filename) || listProjects({ includeArchived: true }).some((summary) => {
       const project = getProject(summary.id);
       return (project?.state?.scenes || []).some((scene) => (scene.lines || []).some((line) => line.assetUrl === url || line.audioUrl === url));
     });
@@ -404,6 +525,9 @@ app.post('/api/tasks/:taskId/retry', (request, response, next) => {
 registerBreezeRoutes(app);
 registerBookImportRoutes(app);
 registerProductionRoutes(app);
+registerProjectManagementRoutes(app);
+registerVoiceLibraryRoutes(app);
+registerPublishRoutes(app);
 // Unknown API routes must not fall through to the SPA fallback: apiRequest
 // would parse the HTML shell as `{}` and treat the call as a success.
 app.use('/api', (_request, response) => response.status(404).json({ error: '接口不存在' }));

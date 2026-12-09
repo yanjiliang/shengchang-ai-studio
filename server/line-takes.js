@@ -16,7 +16,9 @@ import { buildGenerationRequest } from '../shared/generation-requests.mjs';
 import { PRIORITY, queuePositionOf } from './breeze-lane.js';
 import { createPersistentTask, deleteAudioCache, getPersistentTask, getProject, listPersistentTasks, listProjects, updatePersistentTask, updateProject } from './database.js';
 import { runtimePaths } from './media-store.js';
+import { readConfig } from './config-store.js';
 import { appendEvent } from './voice-design.js';
+import { analyzeAndSaveProjectDrift, scoreSingleTakeDrift } from './voice-drift.js';
 import { generationVoiceMap } from './voice-references.js';
 
 export const LINE_TAKES_MAX = 5;
@@ -181,6 +183,13 @@ export async function runLineTakeTask(task, config, { runGeneration }) {
       });
       return;
     }
+    const drift = await scoreSingleTakeDrift({
+      projectId: task.projectId,
+      lineId,
+      takeAudioUrl: result.url,
+      takeContentHash: result.contentHash,
+      config,
+    });
     const take = {
       takeId: task.id, lineId, sceneId, jobId: task.id,
       // 缓存命中时上游没有回 X-Seed，用请求的 seed（缓存键里就是它）。
@@ -188,6 +197,7 @@ export async function runLineTakeTask(task, config, { runGeneration }) {
       audioUrl: result.url, mime: result.mime, contentHash: result.contentHash, voiceId: result.voiceId,
       text: result.text, synthesizedText: result.synthesizedText, engine: result.engine || config.provider || '',
       cached: Boolean(result.cached), reused: false, createdAt: result.createdAt || Date.now(),
+      ...(drift ? { drift } : {}),
     };
     await storeTake(task.projectId, take);
     appendEvent(task.id, { type: 'take', ...take, queuePosition: queuePositionOf(task.id) }, { result: { take } });
@@ -204,7 +214,16 @@ export async function runLineTakeTask(task, config, { runGeneration }) {
 export function listLineTakes(lineId, projectId) {
   const { project, scene, line } = locateLine(lineId, projectId);
   const record = project.state.lineTakes?.[line.id] || { acceptedTakeId: null, takes: [] };
-  return { projectId: project.id, sceneId: scene.id, lineId: line.id, currentAudioUrl: line.audioUrl || '', audioSeed: line.audioSeed ?? null, acceptedTakeId: record.acceptedTakeId || null, takes: record.takes };
+  return {
+    projectId: project.id,
+    sceneId: scene.id,
+    lineId: line.id,
+    currentAudioUrl: line.audioUrl || '',
+    audioSeed: line.audioSeed ?? null,
+    currentVoiceDrift: line.voiceDrift || null,
+    acceptedTakeId: record.acceptedTakeId || null,
+    takes: record.takes,
+  };
 }
 
 // 采用：写成台词当前音频（applyResults 注入，避免循环依赖）。旧试听保留可再切回。
@@ -228,5 +247,7 @@ export async function acceptLineTake(lineId, takeId, { projectId, applyResults }
   const freshRecord = fresh.state.lineTakes?.[line.id] || record;
   const lineTakes = { ...(fresh.state.lineTakes || {}), [line.id]: { ...freshRecord, acceptedTakeId: take.takeId } };
   updateProject(project.id, { trustedAudio: true, state: { ...fresh.state, lineTakes } });
+  const config = await readConfig().catch(() => null);
+  if (config) await analyzeAndSaveProjectDrift(project.id, config).catch(() => {});
   return listLineTakes(line.id, project.id);
 }

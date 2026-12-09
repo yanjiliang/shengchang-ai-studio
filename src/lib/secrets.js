@@ -49,7 +49,7 @@ export function ttsDraftFor(config = {}, provider, presets = {}) {
 
 // PUT /api/config 不带 ttsProviders（服务端按平铺字段写当前引擎那一槽），也不带只读字段。
 export function configForSave(draft = {}) {
-  const { ttsProviders, hasAccessKey, hasLlmApiKey, hasSfxAccessKey, secretHint, llmSecretHint, sfxSecretHint, voiceReady, configPath, llmApiKeyRequired, ...rest } = draft;
+  const { ttsProviders, hasAccessKey, hasLlmApiKey, hasSfxAccessKey, hasAsrApiKey, secretHint, llmSecretHint, sfxSecretHint, asrSecretHint, voiceReady, configPath, llmApiKeyRequired, asrApiKeyRequired, ...rest } = draft;
   return rest;
 }
 

@@ -233,8 +233,54 @@ check('all chapters marked imported', savedBookState.importedCount === 2 && save
 const bookProjectState = (await call(`/api/projects/${bookProject.id}`)).payload;
 check('book scenes appended in chapter order', bookProjectState.state.scenes.length === 2 && bookProjectState.state.scenes[0].title.includes('第一章 山门') && bookProjectState.state.scenes[1].title.includes('第二章 夜雨'), bookProjectState.state.scenes.map((scene) => scene.title).join(' / '));
 check('book sourceText accumulates chapters', bookProjectState.sourceText.includes('第一章 山门') && bookProjectState.sourceText.includes('第二章 夜雨'));
+// 13c. Track 2: chapter in-place reanalyze, episode auto-grouping & export, project hub & storage cleanup.
+const reanalyzeCh0 = await call(`/api/book-imports/${bookId}/chapters/0/reanalyze`, { method: 'POST', body: JSON.stringify({}) });
+check('book chapter reanalyze accepted', reanalyzeCh0.status === 202 && reanalyzeCh0.payload.reanalyze === true, reanalyzeCh0.payload.error || '');
+const reanalyzeTask = await waitForTask(reanalyzeCh0.payload.taskId);
+check('book chapter reanalyze replaces scenes in-place', reanalyzeTask.status === 'completed' && reanalyzeTask.result?.replaced === true && reanalyzeTask.result?.replacedSceneCount === 1, reanalyzeTask.error || reanalyzeTask.message);
+const afterReanalyzeProject = (await call(`/api/projects/${bookProject.id}`)).payload;
+check('book chapter reanalyze keeps second chapter scene intact', afterReanalyzeProject.state.scenes.length === 2 && afterReanalyzeProject.state.scenes[1].id === bookProjectState.state.scenes[1].id);
 const deletedBook = await call(`/api/book-imports/${bookId}`, { method: 'DELETE' });
 check('book import record can be deleted', deletedBook.status === 200);
+
+const autoGrouped = await call(`/api/projects/${projectId}/episodes/auto-group`, { method: 'POST', body: JSON.stringify({ mode: 'by-count', scenesPerEpisode: 1 }) });
+check('episodes auto-group succeeds', autoGrouped.status === 200 && autoGrouped.payload.episodes?.length >= 1, JSON.stringify(autoGrouped.payload));
+const firstEpisodeId = autoGrouped.payload.episodes[0].id;
+const epPrecheck = await call(`/api/projects/${projectId}/export-precheck?episodeId=${encodeURIComponent(firstEpisodeId)}`);
+check('episode export-precheck scopes to episode', epPrecheck.status === 200 && epPrecheck.payload.episodeId === firstEpisodeId);
+const epExport = await call(`/api/projects/${projectId}/export-episode`, { method: 'POST', body: JSON.stringify({ episodeId: firstEpisodeId }) });
+check('episode export accepted', epExport.status === 202 && Boolean(epExport.payload.id), epExport.payload.error || '');
+const epExportTask = await waitForTask(epExport.payload.id);
+check('episode export completes with episode metadata', epExportTask.status === 'completed' && epExportTask.result?.scope === 'episode' && epExportTask.result?.episodeId === firstEpisodeId, epExportTask.error || epExportTask.message);
+const exportsHistory = await call(`/api/projects/${projectId}/exports`);
+check('project export history lists full and episode exports', exportsHistory.status === 200 && exportsHistory.payload.exports?.some((item) => item.scope === 'episode' && item.episodeId === firstEpisodeId && item.fileExists));
+
+const renamedBookProject = await call(`/api/projects/${bookProject.id}`, { method: 'PATCH', body: JSON.stringify({ name: '重命名测试作品', genre: '古风' }) });
+check('project metadata rename succeeds', renamedBookProject.status === 200 && renamedBookProject.payload.name === '重命名测试作品');
+const archivedBookProject = await call(`/api/projects/${bookProject.id}`, { method: 'DELETE' });
+check('project archive succeeds', archivedBookProject.status === 200 && archivedBookProject.payload.permanent === false);
+const withArchivedList = await call('/api/projects?includeArchived=1');
+check('includeArchived returns archived project', withArchivedList.payload.projects?.some((item) => item.id === bookProject.id && item.archived === true));
+const restoredBookProject = await call(`/api/projects/${bookProject.id}/restore`, { method: 'POST' });
+check('archived project can be restored', restoredBookProject.status === 200 && restoredBookProject.payload.archived === false);
+const purgedBookProject = await call(`/api/projects/${bookProject.id}?permanent=1`, { method: 'DELETE' });
+check('project can be permanently deleted', purgedBookProject.status === 200 && purgedBookProject.payload.permanent === true);
+
+const storageSummary = await call('/api/storage/summary');
+check('storage summary reports total and reclaimable bytes', storageSummary.status === 200 && typeof storageSummary.payload.totalBytes === 'number' && typeof storageSummary.payload.reclaimableBytes === 'number');
+const storageCleaned = await call('/api/storage/cleanup', { method: 'POST', body: JSON.stringify({ clearUnreferencedCache: true, clearPreviews: true, clearOrphanMedia: true }) });
+check('storage safe cleanup completes', storageCleaned.status === 200 && typeof storageCleaned.payload.freedBytes === 'number');
+
+// 13b. voice-consistency endpoints: voice-drift check, character merge, and global voice library.
+const driftCheck = await call(`/api/projects/${projectId}/voice-drift/check`, { method: 'POST', body: JSON.stringify({}) });
+check('voice-drift check endpoint runs cleanly', driftCheck.status === 200 && driftCheck.payload.method === 'mfcc13-zscore-loo@v1', JSON.stringify(driftCheck.payload));
+const mergeSource = finalProject.state.characters.find((c) => c.id !== 'narrator');
+if (mergeSource) {
+  const merged = await call(`/api/projects/${projectId}/characters/merge`, { method: 'POST', body: JSON.stringify({ sourceRoleId: mergeSource.id, targetRoleId: 'narrator' }) });
+  check('character merge rewrites dialogue lines into target', merged.status === 200 && merged.payload.targetRoleId === 'narrator' && !merged.payload.project.state.characters.some((c) => c.id === mergeSource.id), JSON.stringify(merged.payload));
+}
+const libList = await call('/api/voice-library');
+check('voice library endpoint returns array', libList.status === 200 && Array.isArray(libList.payload.voices));
 
 // 14. seed script is idempotent: force mode skips when the marker exists
 const seed = await new Promise((resolve) => {
@@ -249,7 +295,7 @@ check('seed script did not duplicate the sample', listing2.payload.projects.filt
 
 // 14. builtin CC0 library: registered, served, guarded against deletion
 const builtin = await call('/api/assets/builtin');
-check('builtin library registered', builtin.payload.assets?.length >= 20, `${builtin.payload.assets?.length ?? 0} 条`);
+check('builtin library registered (60 clips)', builtin.payload.assets?.length >= 60, `${builtin.payload.assets?.length ?? 0} 条`);
 const builtinClip = builtin.payload.assets?.[0];
 const builtinMedia = await fetch(`${BASE}${builtinClip?.url || ''}`);
 check('builtin clip served via /media', builtinMedia.ok, `${builtinMedia.status} ${builtinClip?.url}`);
@@ -282,6 +328,66 @@ for (const label of ['fresh', 'cached']) {
   const finished = await waitForTask(created.payload.id);
   check(`${label} sound without requested duration reports actual 12s`, finished.status === 'completed' && finished.result?.durationMs === 12000, finished.error || JSON.stringify(finished.result));
 }
+
+// 16b. SFX connection test endpoint (demo preview + invalid custom validation)
+const sfxDemoTest = await call('/api/config/test-sfx', { method: 'POST', body: JSON.stringify({ sfxProvider: 'demo' }) });
+check('test-sfx demo returns playable preview', sfxDemoTest.status === 200 && sfxDemoTest.payload.ok === true && String(sfxDemoTest.payload.previewUrl || '').startsWith('data:audio/wav;base64,'), JSON.stringify(sfxDemoTest.payload));
+const sfxBadTest = await call('/api/config/test-sfx', { method: 'POST', body: JSON.stringify({ sfxProvider: 'custom', sfxEndpoint: 'not-a-url', sfxCustomBodyTemplate: '{"prompt":"{{prompt}}"}' }) });
+check('test-sfx rejects invalid custom endpoint with 400 SFX_CONFIG_INVALID', sfxBadTest.status === 400 && sfxBadTest.payload.code === 'SFX_CONFIG_INVALID' && sfxBadTest.payload.field === 'sfxEndpoint', JSON.stringify(sfxBadTest.payload));
+
+// 16c. Track 4: multi-engine TTS test, per-slot config, ASR test & transcribe endpoint validation
+const ttsDemoTest = await call('/api/config/test-tts', { method: 'POST', body: JSON.stringify({ provider: 'demo' }) });
+check('test-tts demo returns playable preview', ttsDemoTest.status === 200 && ttsDemoTest.payload.ok === true && String(ttsDemoTest.payload.previewUrl || '').startsWith('data:audio/wav;base64,'), JSON.stringify(ttsDemoTest.payload));
+const ttsFishNeedKey = await call('/api/config/test-tts', { method: 'POST', body: JSON.stringify({ provider: 'fish-audio', endpoint: 'https://api.fish.audio/v1/tts', accessKey: '' }) });
+check('test-tts validates remote fish-audio requires API key', ttsFishNeedKey.status === 400 && ttsFishNeedKey.payload.code === 'TTS_CONFIG_INVALID' && ttsFishNeedKey.payload.field === 'accessKey', JSON.stringify(ttsFishNeedKey.payload));
+const cfgAfterSlots = await call('/api/config');
+check('publicConfig exposes expanded ttsProviders slots & ASR fields', cfgAfterSlots.status === 200 && ['fish-audio', 'cosyvoice', 'indextts', 'openai-tts'].every((id) => Boolean(cfgAfterSlots.payload.ttsProviders?.[id])) && cfgAfterSlots.payload.asrProvider === 'auto', JSON.stringify(Object.keys(cfgAfterSlots.payload.ttsProviders || {})));
+const asrBadTest = await call('/api/config/test-asr', { method: 'POST', body: JSON.stringify({ asrProvider: 'openai-whisper', asrEndpoint: 'not-a-url' }) });
+check('test-asr rejects invalid openai-whisper endpoint with 400 ASR_CONFIG_INVALID', asrBadTest.status === 400 && asrBadTest.payload.code === 'ASR_CONFIG_INVALID', JSON.stringify(asrBadTest.payload));
+const transcribeBadForm = await call(`/api/projects/${sampleProject.id}/roles/${sampleDetail.state.characters[0].id}/voice-reference/transcribe`, { method: 'POST', body: JSON.stringify({}) });
+check('voice-reference/transcribe rejects non-multipart with 400 REFERENCE_BAD_FORM', transcribeBadForm.status === 400 && transcribeBadForm.payload.code === 'REFERENCE_BAD_FORM', JSON.stringify(transcribeBadForm.payload));
+
+// 16d. Track 5: sidecar SRT/LRC, instant subtitle download/preview, cover upload/delete, M4B chapters & MP4 video export
+check('one-click export generated sidecar SRT & LRC subtitles', Boolean(oneClickTask.result?.srtUrl) && Boolean(oneClickTask.result?.lrcUrl), JSON.stringify({ srtUrl: oneClickTask.result?.srtUrl, lrcUrl: oneClickTask.result?.lrcUrl }));
+if (oneClickTask.result?.srtUrl) {
+  const srtResp = await fetch(`${BASE}${oneClickTask.result.srtUrl}`);
+  const srtBody = await srtResp.text();
+  check('sidecar SRT file served and contains dialogue cue', srtResp.ok && srtBody.includes('-->') && srtBody.includes('我到了'), srtBody.slice(0, 120));
+}
+const subPreview = await call(`/api/projects/${projectId}/subtitles?format=srt&preview=1`);
+check('instant subtitle preview returns cues & chapters', subPreview.status === 200 && subPreview.payload.cueCount >= 1 && subPreview.payload.chapterCount >= 1 && subPreview.payload.content.includes('-->'), JSON.stringify({ cueCount: subPreview.payload.cueCount, chapterCount: subPreview.payload.chapterCount }));
+const lrcResp = await fetch(`${BASE}/api/projects/${projectId}/subtitles?format=lrc`);
+const lrcText = await lrcResp.text();
+check('instant LRC download works', lrcResp.ok && lrcText.includes('[by:声场') && /\[\d\d:\d\d\.\d\d\]/.test(lrcText), lrcText.slice(0, 120));
+const badSubFmt = await call(`/api/projects/${projectId}/subtitles?format=ass`);
+check('invalid subtitle format rejected with 400 SUBTITLE_FORMAT_INVALID', badSubFmt.status === 400 && badSubFmt.payload.code === 'SUBTITLE_FORMAT_INVALID');
+
+// Cover upload (valid 1x1 PNG vs invalid text) + delete
+const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+const badCoverResp = await fetch(`${BASE}/api/projects/${projectId}/cover`, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: Buffer.from('not-a-png-at-all') });
+const badCoverJson = await badCoverResp.json();
+check('invalid cover upload rejected with 415 COVER_INVALID', badCoverResp.status === 415 && badCoverJson.code === 'COVER_INVALID', JSON.stringify(badCoverJson));
+const coverUploadResp = await fetch(`${BASE}/api/projects/${projectId}/cover`, { method: 'POST', headers: { 'Content-Type': 'image/png', 'X-File-Name': 'cover.png' }, body: tinyPng });
+const coverUploadJson = await coverUploadResp.json();
+check('valid cover upload succeeds and serves over /media', coverUploadResp.status === 200 && Boolean(coverUploadJson.cover?.url) && (await fetch(`${BASE}${coverUploadJson.cover.url}`)).ok, JSON.stringify(coverUploadJson.cover));
+
+const m4bEnqueued = await call(`/api/projects/${projectId}/export-m4b`, { method: 'POST', body: JSON.stringify({ author: 'E2E 出品', coverTheme: 'obsidian-gold' }) });
+check('export-m4b accepted (202)', m4bEnqueued.status === 202 && Boolean(m4bEnqueued.payload.id), JSON.stringify(m4bEnqueued.payload));
+const m4bTask = await waitForTask(m4bEnqueued.payload.id);
+check('export-m4b completes with chapters, sidecars, and served file', m4bTask.status === 'completed' && m4bTask.result?.format === 'm4b' && m4bTask.result?.chapterCount >= 1 && (await fetch(`${BASE}${m4bTask.result.url}`)).ok, m4bTask.error || m4bTask.message);
+
+const badAspect = await call(`/api/projects/${projectId}/export-video`, { method: 'POST', body: JSON.stringify({ aspect: 'ultrawide' }) });
+check('export-video rejects unknown aspect with 400 VIDEO_ASPECT_INVALID', badAspect.status === 400 && badAspect.payload.code === 'VIDEO_ASPECT_INVALID');
+const mp4Enqueued = await call(`/api/projects/${projectId}/export-video`, { method: 'POST', body: JSON.stringify({ aspect: 'portrait', coverTheme: 'ink-cyan', burnSubtitles: true, showWaveform: true }) });
+check('export-video accepted (202)', mp4Enqueued.status === 202 && Boolean(mp4Enqueued.payload.id), JSON.stringify(mp4Enqueued.payload));
+const mp4Task = await waitForTask(mp4Enqueued.payload.id);
+check('export-video completes with 720x1280 MP4 served over /media', mp4Task.status === 'completed' && mp4Task.result?.format === 'mp4' && mp4Task.result?.width === 720 && mp4Task.result?.height === 1280 && (await fetch(`${BASE}${mp4Task.result.url}`)).ok, mp4Task.error || mp4Task.message);
+
+const allPubExports = await call(`/api/projects/${projectId}/exports`);
+const pubFormats = new Set((allPubExports.payload.exports || []).map((item) => item.format));
+check('project export history tracks mp3, m4b, and mp4 formats', pubFormats.has('mp3') && pubFormats.has('m4b') && pubFormats.has('mp4'), JSON.stringify([...pubFormats]));
+const delCover = await call(`/api/projects/${projectId}/cover`, { method: 'DELETE' });
+check('project cover can be reset via DELETE /cover', delCover.status === 200 && !delCover.payload.project?.state?.cover);
 
 await call('/api/config', { method: 'PUT', body: JSON.stringify({ sfxProvider: 'custom', sfxEndpoint: `http://127.0.0.1:${fakeLlm.address().port}/invalid-sfx`, sfxCustomBodyTemplate: '{"prompt":"{{prompt}}"}' }) });
 const invalidSound = await call('/api/generate', { method: 'POST', body: JSON.stringify(defaultSoundInput) });

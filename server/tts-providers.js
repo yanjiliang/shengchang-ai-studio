@@ -3,13 +3,29 @@
 // 顶层的 endpoint / accessKey / customHeaders … 仍然保留，永远等于当前引擎那一槽（兼容旧 UI 和所有读取方）。
 // 文本模型（llm*）和音效（sfx*）不在这里，结构不变。
 import { normalizeEndpoint, sameEndpoint } from '../shared/endpoint.mjs';
-import { TTS_UI_PRESETS, VOLCENGINE_DEFAULT_ENDPOINT } from '../shared/tts-presets.mjs';
+import {
+  COSYVOICE_DEFAULT_ENDPOINT,
+  FISH_AUDIO_DEFAULT_ENDPOINT,
+  INDEXTTS_DEFAULT_ENDPOINT,
+  OPENAI_TTS_DEFAULT_ENDPOINT,
+  TTS_UI_PRESETS,
+  VOLCENGINE_DEFAULT_ENDPOINT,
+} from '../shared/tts-presets.mjs';
 
-export const TTS_PROVIDER_IDS = ['demo', 'volcengine-api-key', 'breeze', 'custom'];
+export const TTS_PROVIDER_IDS = ['demo', 'volcengine-api-key', 'breeze', 'fish-audio', 'cosyvoice', 'indextts', 'openai-tts', 'custom'];
 export const TTS_SLOT_FIELDS = ['endpoint', 'accessKey', 'resourceId', 'model', 'audioFormat', 'sampleRate', 'responseMode', 'customHeaders', 'customBodyTemplate'];
 const DEFAULT_BODY_TEMPLATE = '{"text":"{{text}}","voice_id":"{{voiceId}}","emotion":"{{emotion}}","speed":{{speed}}}';
 const SECRET_HEADER = /authorization|token|key|secret/i;
 export const SAVED_SECRET = '__SAVED_SECRET__';
+
+const PROVIDER_DEFAULT_ENDPOINTS = {
+  'volcengine-api-key': VOLCENGINE_DEFAULT_ENDPOINT,
+  'fish-audio': FISH_AUDIO_DEFAULT_ENDPOINT,
+  cosyvoice: COSYVOICE_DEFAULT_ENDPOINT,
+  indextts: INDEXTTS_DEFAULT_ENDPOINT,
+  'openai-tts': OPENAI_TTS_DEFAULT_ENDPOINT,
+};
+const WAV_DEFAULT_PROVIDERS = new Set(['cosyvoice', 'indextts']);
 
 // 设置页切引擎时往草稿里填的预设值（TTS_UI_PRESETS，前后端共用，见 shared/tts-presets.mjs）。切引擎的那次保存里，
 // 等于预设、或只是从上一个引擎原样带过来的字段，视为“没改”，不覆盖目标槽已保存的值。
@@ -18,14 +34,18 @@ export { TTS_UI_PRESETS, VOLCENGINE_DEFAULT_ENDPOINT };
 export function sanitizeTtsSlot(providerId, raw = {}) {
   const input = raw && typeof raw === 'object' ? raw : {};
   const isVolc = providerId === 'volcengine-api-key';
-  // 默认值与旧平铺配置的 DEFAULT_CONFIG 一致（resourceId 默认 seed-tts-2.0、地址默认空），缓存键因此不变。
-  const resourceId = isVolc && !['seed-tts-2.0', 'seed-icl-2.0'].includes(input.resourceId) ? 'seed-tts-2.0' : String(input.resourceId ?? 'seed-tts-2.0');
+  const isLegacySlot = isVolc || providerId === 'demo' || providerId === 'breeze' || providerId === 'custom';
+  // 默认值与旧平铺配置的 DEFAULT_CONFIG 一致（豆包等旧槽 resourceId 默认 seed-tts-2.0、地址默认空），缓存键因此不变。
+  const resourceId = isVolc && !['seed-tts-2.0', 'seed-icl-2.0'].includes(input.resourceId)
+    ? 'seed-tts-2.0'
+    : String(input.resourceId ?? (isLegacySlot ? 'seed-tts-2.0' : ''));
+  const defaultFormat = WAV_DEFAULT_PROVIDERS.has(providerId) ? 'wav' : 'mp3';
   return {
     endpoint: String(input.endpoint || ''),
     accessKey: String(input.accessKey || ''),
     resourceId,
     model: isVolc ? (resourceId === 'seed-icl-2.0' ? 'seed-tts-2.0-standard' : '') : String(input.model || ''),
-    audioFormat: ['mp3', 'wav', 'ogg_opus'].includes(input.audioFormat) ? input.audioFormat : 'mp3',
+    audioFormat: ['mp3', 'wav', 'ogg_opus'].includes(input.audioFormat) ? input.audioFormat : defaultFormat,
     sampleRate: Number(input.sampleRate) || 24000,
     responseMode: String(input.responseMode || 'auto'),
     customHeaders: String(input.customHeaders || '{}'),
@@ -33,8 +53,11 @@ export function sanitizeTtsSlot(providerId, raw = {}) {
   };
 }
 
-// 豆包的空地址 = 官方默认地址（适配器本来就这样回落）；只在比较“地址变没变”时这样看，存储原样不动。
-export const effectiveTtsEndpoint = (providerId, endpoint) => normalizeEndpoint(providerId === 'volcengine-api-key' && !normalizeEndpoint(endpoint) ? VOLCENGINE_DEFAULT_ENDPOINT : endpoint);
+// 各内置引擎的空地址 = 官方/本地默认地址（适配器本来就这样回落）；只在比较“地址变没变”时这样看，存储原样不动。
+export const effectiveTtsEndpoint = (providerId, endpoint) => {
+  const normalized = normalizeEndpoint(endpoint);
+  return normalizeEndpoint(!normalized && PROVIDER_DEFAULT_ENDPOINTS[providerId] ? PROVIDER_DEFAULT_ENDPOINTS[providerId] : normalized);
+};
 
 const pickSlot = (source) => Object.fromEntries(TTS_SLOT_FIELDS.filter((field) => source[field] !== undefined).map((field) => [field, source[field]]));
 
@@ -60,7 +83,7 @@ function flatOwner(flat) {
 export function migrateFlatTts(input, provider) {
   const flat = pickSlot(input);
   const slots = Object.fromEntries(TTS_PROVIDER_IDS.map((id) => [id, sanitizeTtsSlot(id, {})]));
-  if (provider === 'volcengine-api-key' || provider === 'custom') slots[provider] = sanitizeTtsSlot(provider, flat);
+  if (['volcengine-api-key', 'custom', 'fish-audio', 'cosyvoice', 'indextts', 'openai-tts'].includes(provider)) slots[provider] = sanitizeTtsSlot(provider, flat);
   else if (flat.accessKey || /^https?:\/\//i.test(String(flat.endpoint || '').trim())) {
     const owner = flatOwner(flat);
     slots[owner] = sanitizeTtsSlot(owner, flat);

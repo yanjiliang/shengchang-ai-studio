@@ -473,7 +473,7 @@ describe('4 TTS_UI_PRESETS 搬到 shared/tts-presets.mjs', () => {
   test('服务端再导出的就是同一个对象，内容不变', () => {
     assert.equal(ttsProviders.TTS_UI_PRESETS, TTS_UI_PRESETS);
     assert.equal(ttsProviders.VOLCENGINE_DEFAULT_ENDPOINT, VOLCENGINE_DEFAULT_ENDPOINT);
-    assert.deepEqual(Object.keys(TTS_UI_PRESETS), ['demo', 'volcengine-api-key', 'custom', 'breeze']);
+    assert.deepEqual(Object.keys(TTS_UI_PRESETS), ['demo', 'volcengine-api-key', 'custom', 'breeze', 'fish-audio', 'cosyvoice', 'indextts', 'openai-tts']);
     assert.equal(TTS_UI_PRESETS['volcengine-api-key'].endpoint, 'https://openspeech.bytedance.com/api/v3/tts/unidirectional');
   });
 });

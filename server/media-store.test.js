@@ -11,7 +11,7 @@ import { after, test } from 'node:test';
 // channel count, track count - with ffprobe.
 const scratch = mkdtempSync(path.join(tmpdir(), 'shengchang-media-test-'));
 process.env.SHENGCHANG_RUNTIME_DIR = scratch;
-const { buildRenderFilterGraph, ensureRuntime, probeFfmpeg, renderScenePreview, resolveSceneTimeline, runtimePaths } = await import('./media-store.js');
+const { buildRenderFilterGraph, ensureRuntime, exportProjectTimeline, probeFfmpeg, renderScenePreview, resolveProjectTimeline, resolveSceneTimeline, runtimePaths } = await import('./media-store.js');
 
 const hasFfmpeg = await probeFfmpeg();
 const needsFfmpeg = { skip: hasFfmpeg ? false : '需要 ffmpeg/ffprobe' };
@@ -290,4 +290,94 @@ test('混音：三总线混合（多距离对白 + 循环环境/音乐 + 自动�
   assert.equal(probed.sampleRate, 48000);
   assert.equal(probed.channels, 2);
   assert.ok(Math.abs(probed.durationSeconds - 3.62) < 0.2, `实际时长应接近 3.62s: ${probed.durationSeconds}`);
+});
+
+function measureChannelWindowDb(exportUrl, channelIndex, startSec, durationSec) {
+  const source = path.join(runtimePaths.EXPORT_DIR, path.basename(exportUrl));
+  const res = spawnSync(
+    'ffmpeg',
+    ['-hide_banner', '-ss', String(startSec), '-t', String(durationSec), '-i', source, '-af', `pan=mono|c0=c${channelIndex},volumedetect`, '-f', 'null', '-'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const match = res.stderr.match(/mean_volume:\s*([-\d.]+)\s*dB/);
+  assert.ok(match, `无法解析声道音量: ${res.stderr}`);
+  return Number(match[1]);
+}
+
+test('混音：抢白叠音（负句后停顿）让下句提前切入并正确渲染', needsFfmpeg, async () => {
+  await ensureRuntime();
+  const a = writeSineWav('overlap-a.wav', 1.2, 240);
+  const b = writeSineWav('overlap-b.wav', 1.0, 420);
+  const scene = {
+    id: 'scene-overlap',
+    title: '抢白叠音',
+    lines: [
+      dialogue('l1', a, { gapAfterMs: -500 }),
+      dialogue('l2', b, { gapAfterMs: 0 }),
+    ],
+  };
+
+  const resolved = await resolveSceneTimeline(scene);
+  assert.deepEqual(resolved.tracks.map((track) => Math.round(track.start * 1000)), [0, 700]);
+  // l1: 0..1.2, l2: 0.7..1.7 → total = 1.7s + 0.18s tailPad = 1.88s
+  const result = await renderScenePreview({ projectId: 'proj', scene });
+  assert.equal(result.durationMs, 1880);
+  const probed = probeOutput(result.url);
+  assert.ok(Math.abs(probed.durationSeconds - 1.88) < 0.2, `叠音总长应接近 1.88s: ${probed.durationSeconds}`);
+});
+
+test('混音：立体声动态声像移动（pan → panEnd）实现真实左右声道平移', needsFfmpeg, async () => {
+  await ensureRuntime();
+  const tone = writeSineWav('pan-sweep.wav', 1.6, 520);
+  const scene = {
+    id: 'scene-pan-sweep',
+    title: '动态声像',
+    lines: [dialogue('l1', tone, { pan: -0.85, panEnd: 0.85, gapAfterMs: 0 })],
+  };
+
+  const graph = buildRenderFilterGraph(await resolveSceneTimeline(scene), { normalize: false, tailPadMs: 180 });
+  const graphText = graph.filters.join(';');
+  assert.match(graphText, /channelsplit=channel_layout=stereo/, '动态声像应拆左右声道逐帧调制');
+  assert.match(graphText, /eval=frame/, '动态声像应使用 frame 级体积包络');
+
+  const result = await renderScenePreview({ projectId: 'proj', scene });
+  // 前 0.35s 声音偏左（L 显著大于 R），后 0.35s（1.15s..1.5s）声音偏右（R 显著大于 L）
+  const earlyL = measureChannelWindowDb(result.url, 0, 0.05, 0.35);
+  const earlyR = measureChannelWindowDb(result.url, 1, 0.05, 0.35);
+  const lateL = measureChannelWindowDb(result.url, 0, 1.15, 0.35);
+  const lateR = measureChannelWindowDb(result.url, 1, 1.15, 0.35);
+  assert.ok(earlyL - earlyR > 4, `起始段左声道应明显更响（L=${earlyL}, R=${earlyR}）`);
+  assert.ok(lateR - lateL > 4, `结束段右声道应明显更响（L=${lateL}, R=${lateR}）`);
+});
+
+test('整集导出：场景转场交叉淡化（sceneCrossfadeMs）平滑叠合并缩短总时长', needsFfmpeg, async () => {
+  await ensureRuntime();
+  const s1Voice = writeSineWav('xfade-s1.wav', 1.5, 260);
+  const s2Voice = writeSineWav('xfade-s2.wav', 1.5, 440);
+  const baseProject = {
+    id: 'proj-xfade',
+    name: '转场测试',
+    state: {
+      mixSettings: { sceneCrossfadeMs: 600 },
+      scenes: [
+        { id: 'sc-1', title: '第一场', lines: [dialogue('a1', s1Voice, { gapAfterMs: 0 })] },
+        { id: 'sc-2', title: '第二场', lines: [dialogue('a2', s2Voice, { gapAfterMs: 0 })] },
+      ],
+    },
+  };
+
+  // 硬切对照组：两场各自 1.5s + 0.18s 尾垫 = 1.68s，合计 3.36s
+  const hardProject = { ...baseProject, state: { ...baseProject.state, mixSettings: { sceneCrossfadeMs: 0 } } };
+  const hardLayout = await resolveProjectTimeline(hardProject);
+  const xfadeLayout = await resolveProjectTimeline(baseProject);
+  assert.equal(hardLayout.scenes[1].startMs - xfadeLayout.scenes[1].startMs, 600, '交叉淡化应让后一场提前 600ms 切入');
+  assert.equal(hardLayout.durationMs - xfadeLayout.durationMs, 600, '交叉淡化应缩短总时长 600ms');
+
+  const exported = await exportProjectTimeline({ project: baseProject });
+  assert.equal(exported.durationMs, xfadeLayout.durationMs);
+  assert.equal(exported.scenes[1].crossfadeInMs, 600);
+  const probed = probeOutput(exported.url);
+  const expectedSec = xfadeLayout.durationMs / 1000;
+  assert.ok(Math.abs(probed.durationSeconds - expectedSec) < 0.25, `实际导出时长应接近 ${expectedSec}s: ${probed.durationSeconds}`);
 });

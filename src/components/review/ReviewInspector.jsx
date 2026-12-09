@@ -1,5 +1,6 @@
-import { Check, ChevronDown, Flag, LoaderCircle, Pause, Play, PlayCircle, RotateCcw, Shuffle, X } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, Flag, LoaderCircle, Pause, Play, PlayCircle, RotateCcw, Shuffle, X } from 'lucide-react';
 import { useEffect, useId, useState } from 'react';
+import { driftLabel, driftState, driftTooltip } from '../../lib/drift.js';
 import { singleAudio } from '../../lib/single-audio.js';
 import { useSingleAudio } from '../../lib/useSingleAudio.js';
 import { MARK_REASONS, MAX_TAKES, OFFLINE_REGEN, PREV_TAIL_SEC, formatClock, isMarked, jobText, regenHint, staleReasonText, takeTags } from '../../lib/review.js';
@@ -99,17 +100,20 @@ function History({ takes, activeTakeId, mixTakeId, pendingTakeId, busy, onUse })
 }
 
 // 右侧检查面板（手机：底部抽屉）。
-export function ReviewInspector({ line, index, prevLine, timelineItem, sceneNumber, nameOf, emotions, takes: rawTakes, job, breezeOnline, batchRunning, busy, tailSegment, draft, onDraft, breezeMode = true, onPlayFrom, onToggleMark, onToggleReason, onRegen, onCancelJob, onAccept, onKeep, onUse, onClose }) {
+export function ReviewInspector({ line, index, prevLine, timelineItem, sceneNumber, nameOf, emotions, takes: rawTakes, job, breezeOnline, batchRunning, busy, tailSegment, draft, onDraft, breezeMode = true, typicalLine = null, onAcknowledgeDrift = null, onUndoAcknowledgeDrift = null, onPlayFrom, onToggleMark, onToggleReason, onRegen, onCancelJob, onAccept, onKeep, onUse, onClose }) {
   const audio = useSingleAudio();
   const titleId = useId();
   // line.renderSeed（0028 起）= 现在这条音频实际用的 seed：挂到音频就是这条的那版上，详情里显示。
   const takes = !line || !Number.isInteger(line.renderSeed) ? rawTakes : { ...rawTakes, takes: rawTakes.takes.map((take) => take.audioUrl && take.audioUrl === line.audioUrl ? { ...take, renderSeed: line.renderSeed } : take) };
   if (!line) return <aside className="review-inspector is-empty"><p className="muted">点一句台词，在这里标记问题或换一条。</p></aside>;
   const marked = isMarked(line);
+  const driftStatus = driftState(line);
   const edited = draft.text !== (line.text || '') || draft.emotion !== (line.emotion || '') || draft.subtext !== (line.subtext || '');
   const status = jobText(job && !breezeOnline && job.status === 'queued' ? { ...job, status: 'offline' } : job);
   const soloId = `solo:${line.id}`;
   const soloPlaying = audio.playing && audio.id === soloId;
+  const typicalId = typicalLine ? `typical:${typicalLine.id}` : '';
+  const typicalPlaying = Boolean(typicalId) && audio.playing && audio.id === typicalId;
   const original = takes.takes.find((take) => take.takeId === (takes.activeTakeId || line.activeTakeId));
   const fresh = takes.takes.find((take) => take.takeId === (takes.pendingTakeId || line.pendingTakeId));
   const generating = job && ['queued', 'running', 'stopping'].includes(job.status);
@@ -129,6 +133,26 @@ export function ReviewInspector({ line, index, prevLine, timelineItem, sceneNumb
         <button type="button" className="button secondary-button" disabled={!line.audioUrl} aria-pressed={soloPlaying} onClick={() => singleAudio.toggle(soloId, line.audioUrl)}>{soloPlaying ? <Pause size={13} /> : <Play size={13} />}{soloPlaying ? '停止' : '只听这句'}</button>
         <button type="button" className="button ghost-button" disabled={!timelineItem} onClick={onPlayFrom}><PlayCircle size={13} />从这句开始播整集</button>
       </div>
+
+      {driftStatus === 'drift' || driftStatus === 'acknowledged' ? (
+        <section className={`review-section review-drift-card ${driftStatus === 'acknowledged' ? 'is-acknowledged' : ''}`} aria-labelledby={`${titleId}-drift`}>
+          <h4 id={`${titleId}-drift`}><AlertTriangle size={13} aria-hidden="true" />{driftStatus === 'acknowledged' ? '已保持原样（忽略本次音色偏离）' : driftLabel(line, nameOf)}</h4>
+          <p className="muted">{driftTooltip(line, nameOf)}</p>
+          <div className="inspector-row">
+            {typicalLine?.audioUrl ? (
+              <button type="button" className="button secondary-button" aria-pressed={typicalPlaying} onClick={() => singleAudio.toggle(typicalId, typicalLine.audioUrl)} title={`本角色典型句：「${String(typicalLine.text || '').slice(0, 30)}」`}>
+                {typicalPlaying ? <Pause size={13} /> : <Play size={13} />}{typicalPlaying ? '停止典型句' : '听典型句对比'}
+              </button>
+            ) : null}
+            {driftStatus === 'drift' && onAcknowledgeDrift ? (
+              <button type="button" className="button ghost-button" onClick={onAcknowledgeDrift}><Check size={13} />保持原样</button>
+            ) : null}
+            {driftStatus === 'acknowledged' && onUndoAcknowledgeDrift ? (
+              <button type="button" className="button ghost-button" onClick={onUndoAcknowledgeDrift}><RotateCcw size={13} />恢复偏离提示</button>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
 
       <section className="review-section" aria-labelledby={`${titleId}-mark`}>
         <h4 id={`${titleId}-mark`}>标记问题</h4>

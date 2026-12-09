@@ -92,8 +92,17 @@ export function createLane({ concurrency = 1 } = {}) {
   };
 }
 
-// 默认并发：Breeze 1（本机单卡）；豆包 / 自定义 HTTP 2（与旧任务泵一致）；demo 4。
-export const DEFAULT_ENGINE_CONCURRENCY = Object.freeze({ breeze: 1, 'volcengine-api-key': 2, custom: 2, demo: 4 });
+// 默认并发：本地单卡引擎（Breeze / CosyVoice / IndexTTS）1；云端与自定义 HTTP 2；demo 4。
+export const DEFAULT_ENGINE_CONCURRENCY = Object.freeze({
+  breeze: 1,
+  'volcengine-api-key': 2,
+  'fish-audio': 2,
+  cosyvoice: 1,
+  indextts: 1,
+  'openai-tts': 2,
+  custom: 2,
+  demo: 4,
+});
 export const ENGINE_CONCURRENCY_MAX = 8;
 
 export function normalizeEngineConcurrency(input = {}) {

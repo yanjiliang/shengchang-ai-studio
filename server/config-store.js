@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { validateProviderConfig } from './model-adapters.js';
 import { llmRequiresApiKey } from './llm-client.js';
+import { ASR_DEFAULT_TIMEOUT_MS, ASR_PROVIDERS, asrRequiresApiKey } from './asr-client.js';
 import { DEFAULT_ENGINE_CONCURRENCY, normalizeEngineConcurrency } from './breeze-lane.js';
 import { activeTtsSettings, LEGACY_BYTE_PROVIDERS, legacyByteEndpoint, publicTtsProviders, redactHeaders, sanitizeTtsProviders } from './tts-providers.js';
 import { BREEZE_DEFAULT_ENDPOINT, BREEZE_DEFAULT_TIMEOUT_MS, normalizeBreezeEndpoint, normalizeBreezeTimeout } from './breeze.js';
@@ -33,7 +34,14 @@ export const DEFAULT_CONFIG = {
   // 按引擎的并发（同时在飞的生成请求数）与单次请求超时。Breeze 的超时用上面的
   // breezeTimeoutMs；这里管豆包与自定义 HTTP。
   engineConcurrency: { ...DEFAULT_ENGINE_CONCURRENCY },
-  engineTimeoutMs: { 'volcengine-api-key': 90_000, custom: 90_000 },
+  engineTimeoutMs: {
+    'volcengine-api-key': 90_000,
+    'fish-audio': 90_000,
+    cosyvoice: 180_000,
+    indextts: 180_000,
+    'openai-tts': 90_000,
+    custom: 90_000,
+  },
   // seed-tts-2.0 指令末尾追加“保持当前基础音色稳定”（见 model-adapters.js）。
   ttsStableSpeaker: true,
   targetLufs: -16,
@@ -50,6 +58,13 @@ export const DEFAULT_CONFIG = {
   sfxTimeoutMs: 120_000,
   sfxCustomHeaders: '{}',
   sfxCustomBodyTemplate: '{"prompt":"{{prompt}}","duration":{{durationSec}}}',
+  // 参考音自动转写（ASR）：默认 auto（纯本机 Breeze MLX-Whisper → 本机 Whisper CLI）。
+  asrProvider: 'auto',
+  asrEndpoint: '',
+  asrApiKey: '',
+  asrModel: '',
+  asrLanguage: 'zh',
+  asrTimeoutMs: ASR_DEFAULT_TIMEOUT_MS,
 };
 
 export function sanitizeConfig(input = {}) {
@@ -86,6 +101,12 @@ export function sanitizeConfig(input = {}) {
     sfxTimeoutMs: Number.isInteger(Number(config.sfxTimeoutMs)) && Number(config.sfxTimeoutMs) >= 5_000 && Number(config.sfxTimeoutMs) <= 1_800_000 ? Number(config.sfxTimeoutMs) : 120_000,
     sfxCustomHeaders: String(config.sfxCustomHeaders || '{}'),
     sfxCustomBodyTemplate: String(config.sfxCustomBodyTemplate || DEFAULT_CONFIG.sfxCustomBodyTemplate),
+    asrProvider: ASR_PROVIDERS.includes(config.asrProvider) ? config.asrProvider : 'auto',
+    asrEndpoint: String(config.asrEndpoint || '').trim(),
+    asrApiKey: String(config.asrApiKey || ''),
+    asrModel: String(config.asrModel || '').trim(),
+    asrLanguage: String(config.asrLanguage || 'zh').trim() || 'zh',
+    asrTimeoutMs: Number.isInteger(Number(config.asrTimeoutMs)) && Number(config.asrTimeoutMs) >= 5_000 && Number(config.asrTimeoutMs) <= 600_000 ? Number(config.asrTimeoutMs) : ASR_DEFAULT_TIMEOUT_MS,
   };
 }
 
@@ -139,15 +160,19 @@ export function publicConfig(config) {
     accessKey: '',
     llmApiKey: '',
     sfxAccessKey: '',
+    asrApiKey: '',
     hasAccessKey: Boolean(config.accessKey),
     hasLlmApiKey: Boolean(config.llmApiKey),
     // 本地 OpenAI 兼容服务不需要 Key；方舟默认地址需要（前端据此决定是否提示必填）。
     llmApiKeyRequired: llmRequiresApiKey(config.llmEndpoint),
     hasSfxAccessKey: Boolean(config.sfxAccessKey),
+    hasAsrApiKey: Boolean(config.asrApiKey),
+    asrApiKeyRequired: asrRequiresApiKey(config.asrEndpoint),
     voiceReady,
     llmSecretHint: secretHint(config.llmApiKey),
     secretHint: secretHint(config.accessKey),
     sfxSecretHint: secretHint(config.sfxAccessKey),
+    asrSecretHint: secretHint(config.asrApiKey),
     // 每个语音引擎各自保存的设置摘要：不含 Key 值，请求头密钥打码。
     ttsProviders: publicTtsProviders(config.ttsProviders, secretHint),
     configPath: CONFIG_PATH,

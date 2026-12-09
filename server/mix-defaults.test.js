@@ -4,7 +4,18 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { defaultGapAfterMs, distanceFilters, normalizeDistance, resolveGapAfterMs, sfxCursorAdvanceMs } from '../shared/mix-defaults.mjs';
+import {
+  clampGapAfterMs,
+  defaultGapAfterMs,
+  distanceFilters,
+  nextDialogueCursorMs,
+  normalizeDistance,
+  panLabel,
+  resolveGapAfterMs,
+  resolvePanRange,
+  resolveSceneCrossfadeMs,
+  sfxCursorAdvanceMs,
+} from '../shared/mix-defaults.mjs';
 import { timelinePreview } from '../src/lib/timeline.js';
 import { toneWav } from './test-support/mock-breeze.js';
 
@@ -98,5 +109,42 @@ test('前端预览与服务端混音在含动作音效与声床时完全对齐',
     server.tracks.map((track) => [track.lineId, Math.round(track.start * 1000), Math.round(track.duration * 1000)]),
     preview.tracks.map((track) => [track.line.id, track.startMs, track.durationMs]),
   );
+  assert.equal(Math.round(server.totalDuration * 1000), preview.totalMs);
+});
+
+test('抢白叠音（负句后停顿）、立体声声像范围与场景转场交叉淡化规则', async () => {
+  // 抢白叠音：提前切入但绝不倒流
+  assert.equal(clampGapAfterMs(-500), -500);
+  assert.equal(clampGapAfterMs(-9999), -2000);
+  assert.equal(nextDialogueCursorMs({ startMs: 0, durationMs: 1200, gapAfterMs: -500, prevCursorMs: 0 }), 700);
+  // 极端负停顿受 minLead = max(80, 20% duration) 保护，不会早于当前句前段
+  assert.equal(nextDialogueCursorMs({ startMs: 1000, durationMs: 1000, gapAfterMs: -2000, prevCursorMs: 1000 }), 1200);
+
+  // 立体声声像与移动判断
+  assert.deepEqual(resolvePanRange({ pan: -0.8, panEnd: '' }), { pan: -0.8, panEnd: -0.8, moving: false });
+  assert.deepEqual(resolvePanRange({ pan: -0.8, panEnd: 0.8 }), { pan: -0.8, panEnd: 0.8, moving: true });
+  assert.equal(panLabel(0), '居中');
+  assert.equal(panLabel(-0.8, 0.8), '极左 → 极右');
+  assert.equal(panLabel(0.4), '右偏');
+
+  // 场景转场交叉淡化：默认 0，支持作品级与场景级覆盖，并安全限幅至较短场景 40%
+  assert.equal(resolveSceneCrossfadeMs({ prevDurationMs: 4000, nextDurationMs: 4000, projectCrossfadeMs: 0 }), 0);
+  assert.equal(resolveSceneCrossfadeMs({ prevDurationMs: 4000, nextDurationMs: 4000, projectCrossfadeMs: 1200 }), 1200);
+  assert.equal(resolveSceneCrossfadeMs({ prevDurationMs: 2000, nextDurationMs: 4000, projectCrossfadeMs: 1200 }), 800, '不得超过较短场景的 40%');
+  assert.equal(resolveSceneCrossfadeMs({ prevDurationMs: 4000, nextDurationMs: 4000, projectCrossfadeMs: 1200, nextScene: { transition: { crossfadeMs: 500 } } }), 500, '场景级显式设置优先');
+  assert.equal(resolveSceneCrossfadeMs({ prevDurationMs: 100, nextDurationMs: 4000, projectCrossfadeMs: 1200 }), 0, '过短场景自动退回硬切');
+
+  // 服务端与前端预览在抢白叠音场景下完全毫秒对齐
+  mkdirSync(runtimePaths.MEDIA_DIR, { recursive: true });
+  writeFileSync(path.join(runtimePaths.MEDIA_DIR, 'one.wav'), toneWav(1));
+  const scene = { id: 's-overlap', title: '抢白对齐', lines: [
+    { id: 'o1', type: 'dialogue', audioUrl: '/media/one.wav', mix: { gapAfterMs: -400 } },
+    { id: 'o2', type: 'dialogue', audioUrl: '/media/one.wav', mix: { gapAfterMs: -300 } },
+    { id: 'o3', type: 'dialogue', audioUrl: '/media/one.wav', mix: { gapAfterMs: 0 } },
+  ] };
+  const server = await resolveSceneTimeline(scene);
+  const preview = timelinePreview(scene, new Map([['o1', 1000], ['o2', 1000], ['o3', 1000]]));
+  assert.deepEqual(server.tracks.map((track) => Math.round(track.start * 1000)), [0, 600, 1300]);
+  assert.deepEqual(preview.tracks.map((track) => track.startMs), [0, 600, 1300]);
   assert.equal(Math.round(server.totalDuration * 1000), preview.totalMs);
 });

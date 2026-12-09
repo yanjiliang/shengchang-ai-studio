@@ -93,8 +93,8 @@ stale 计数（预检 / 一键 / 时间线 / lastExport）一律**照原样显�
 
 ## 8. 设计稿 / openapi 与实现的差异（未改，留给决定）
 
-- 没有 unlock / relock / 声音历史接口；`MissingRole` 没有原因字段（自动设计失败时显示「未设计」+「自动设计没成功 · 原因：…」靠 job 错误）。
-- 没有标记接口；`LineTakes` 不带 `line`；没有 ETA、`voiceDrift`；只有轮询；transcribe 接口未用（ASR 不在范围）。
+- 已补齐 unlock（`DELETE .../voice-reference`）、history（`GET .../voice-reference/history`）、relock（`POST .../voice-reference/relock`）、角色合并（`POST /api/projects/{id}/characters/merge`）、声纹偏离复检（`POST /api/projects/{id}/voice-drift/check`）与跨作品个人声优库（`/api/voice-library`）；`MissingRole` 暂不含原因字段。
+- 没有标记接口；没有 ETA；只有轮询；transcribe 接口未用（ASR 待后续路线实现）。
 - 导出 = 重新混音，不能撤销；原始音频不算一个版本；接受版本会清掉标记；清理旧版本时不保护进行中的版本；导出文件名带 UUID 前缀。
 - progress 是 0–100；`VoiceReference` 字段名与 openapi 不同；时间线 `lufs` 是旧值；`endMs` 不含停顿。
 - GET timeline 304 句约 15 秒；test-llm 有 500 路径；默认 `llmEndpoint` 指向 volces。

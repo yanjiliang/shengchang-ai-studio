@@ -26,7 +26,7 @@ export function ImportHub({ books, onCancel, onContinue, onDelete, onNewFile }) 
               </div>
               {book.remainingCount > 0
                 ? <button className="button primary-button" type="button" onClick={() => onContinue(book.id)}>继续</button>
-                : <span className="import-hub-done">已完成</span>}
+                : <button className="button secondary-button" type="button" onClick={() => onContinue(book.id)}>查看 / 重拆章节</button>}
               <button className="button secondary-button" type="button" title="只删除导入记录，不删除已生成的场景" onClick={() => onDelete(book.id)}>删除记录</button>
             </div>
           )) : <p className="dialog-detail">没有保存的导入记录。</p>}

@@ -13,9 +13,9 @@
 
 ## English Quickstart
 
-ShengChang turns a novel chapter into a finished radio-drama episode: scene/line breakdown → per-character voice mapping → directed TTS (emotion / subtext / intensity / distance folded into one voice instruction) → FFmpeg mix desk with sidechain ducking → loudness-normalized MP3.
+ShengChang turns a novel chapter into a finished radio-drama episode: scene/line breakdown → per-character voice mapping & voice library → directed TTS (emotion / subtext / intensity / distance folded into one voice instruction) → spatial FFmpeg mix desk (distance modeling, stereo pan sweep, overlapping dialogue, sidechain ducking, scene crossfades) → loudness-normalized MP3, chaptered M4B audiobook, synced SRT/LRC/VTT subtitles, and waveform-subtitled MP4 video.
 
-**Zero-key first run.** A fresh install ships with a sample project — a condensed, direction-rich excerpt from *Journey to the West* (Chapter 27, public domain) — and defaults to the offline demo engine. Clone, install, run, and the full pipeline (一键成片 one-click episode) works end-to-end with placeholder tones: no API key, no signup, no cost. The plumbing is real; only the voice is a placeholder. Real voices come from a Breeze TTS service running on your own machine (default `http://127.0.0.1:4180`; you download the weights yourself, and their license is non-commercial only). Importing your own novel (TXT / EPUB / DOCX / Markdown / HTML) **requires a text model** you configure yourself (any OpenAI-compatible endpoint; there is no default provider): the sample project works zero-key, but text-model analysis does not fall back to a rule-based breakdown. Doubao (Volcengine) TTS is supported as an optional cloud engine.
+**Zero-key first run.** A fresh install ships with a sample project — a condensed, direction-rich excerpt from *Journey to the West* (Chapter 27, public domain) — and defaults to the offline demo engine. Clone, install, run, and the full pipeline (一键成片 one-click episode) works end-to-end with placeholder tones: no API key, no signup, no cost. The plumbing is real; only the voice is a placeholder. Real voices come from a local Breeze TTS service running on your own machine (default `http://127.0.0.1:4180`; you download the weights yourself, and their license is non-commercial only), or any of the built-in engines: Doubao (Volcengine), Fish Audio, CosyVoice, IndexTTS, OpenAI-compatible TTS, or Custom HTTP. Importing your own novel (TXT / EPUB / DOCX / Markdown / HTML) **requires a text model** you configure yourself (any OpenAI-compatible endpoint; there is no default provider): the sample project works zero-key, but text-model analysis does not fall back to a rule-based breakdown.
 
 ```bash
 # Requirements: Node.js 22.5+, FFmpeg + ffprobe on PATH
@@ -216,12 +216,18 @@ npm run test:e2e  # 沙箱端到端：真实起服务、走完生成/一键成�
 
 ## 模型配置
 
-进入左下角“设置”。语音引擎有四种：本机 Breeze（主力）、豆包语音（可选云端）、自定义 HTTP、离线演示：
+进入左下角“设置”。语音引擎支持 8 种（各自独立分槽保存在 `ttsProviders` 中，切换不丢配置，均支持「测试连接」并试听样例）：
 
-- 豆包语音（火山引擎新版 API Key）：`/api/v3/tts/unidirectional` 流式接口，使用 `X-Api-Key` 请求头，按 Resource ID 选择模型（`seed-tts-2.0` 或 `seed-icl-2.0`）。`seed-tts-2.0` 下，台词的情绪、情绪强度、语速和潜台词会合并为一条只描述情绪与节奏的语音指令送入 `additions.context_texts`（实测音色类指令无效，声音距离不再进指令）；哪些音色实测“可导演”记录在 `server/directable-voices.json`，用 `scripts/measure-instruction.mjs` 复测；`seed-icl-2.0` 仅使用台词文本与语速。
-- 本机 Breeze：`/tts` 的 `instruction` 由声场生成并以声场为准（`server/model-adapters.js` 的 `breezeInstruction`，规则与 Breeze 自带的一致：情绪程度 + 语速 + 潜台词，≤ 300 字，不加音色稳定从句、不写停顿）；没有任何表演参数时发空字符串，即纯克隆。Breeze 在 `X-Instruction-B64` 回显实际用的指令，不一致时服务端只记一条警告日志。
-- 自定义 HTTP：使用 JSON 请求头和请求体模板连接其他服务。请求体模板支持 `{{text}}`、`{{voiceId}}`、`{{emotion}}`、`{{emotionScale}}`、`{{speed}}`、`{{model}}`、`{{subtext}}`、`{{distance}}` 等变量。
-- 开发测试引擎（demo）：只用于离线验证生成、回放和导出链路，不用于正式制作。
+- **本机 Breeze-TTS-2**（主力）：`/tts` 的 `instruction` 由声场生成并以声场为准（`server/model-adapters.js` 的 `breezeInstruction`，规则与 Breeze 自带的一致：情绪程度 + 语速 + 潜台词，≤ 300 字，不加音色稳定从句、不写停顿）；没有任何表演参数时发空字符串，即纯克隆。Breeze 在 `X-Instruction-B64` 回显实际用的指令，不一致时服务端只记一条警告日志。
+- **豆包语音（火山引擎新版 API Key）**：`/api/v3/tts/unidirectional` 流式接口，使用 `X-Api-Key` 请求头，按 Resource ID 选择模型（`seed-tts-2.0` 或 `seed-icl-2.0`）。`seed-tts-2.0` 下，台词的情绪、情绪强度、语速和潜台词会合并为一条只描述情绪与节奏的语音指令送入 `additions.context_texts`（实测音色类指令无效，声音距离不再进指令）；哪些音色实测“可导演”记录在 `server/directable-voices.json`，用 `scripts/measure-instruction.mjs` 复测；`seed-icl-2.0` 仅使用台词文本与语速。
+- **Fish Audio**（云端 / 自托管）：`/v1/tts` 接口，支持 `reference_id` 角色声音模型与情绪标记。
+- **CosyVoice**（本地 / 自托管）：支持零样本克隆（`/inference_zero_shot`）与预置音色（`/inference_sft`），支持指令模式（`/inference_instruct2`）。
+- **IndexTTS**（本地 / 自托管）：面向影视配音与高情感表达的本地语音服务适配。
+- **OpenAI 兼容 TTS**：适配 `/v1/audio/speech`（OpenAI、Kokoro-FastAPI、Edge-TTS 代理、Speaches 等），云端要求 Key、本机回环地址免 Key。
+- **自定义 HTTP**：使用 JSON 请求头和请求体模板连接其他服务。请求体模板支持 `{{text}}`、`{{voiceId}}`、`{{emotion}}`、`{{emotionScale}}`、`{{speed}}`、`{{model}}`、`{{subtext}}`、`{{distance}}` 等变量。
+- **开发测试引擎（demo）**：只用于离线验证生成、回放和导出链路，不用于正式制作。
+
+**本地参考音自动转写（ASR）**：上传 5–30 秒角色参考音时支持一键自动识别原话文本（`POST /api/projects/:projectId/roles/:roleId/voice-reference/transcribe`）。默认按「Breeze 内置 MLX-Whisper `/transcribe` → 本机 Whisper CLI（`mlx_whisper` / `whisper`）」本地级联回退，绝不静默外发网络；也可在设置页手动选择 OpenAI Whisper 兼容转写接口并「测试连接」。
 
 小说拆解使用 OpenAI Chat Completions 兼容接口（出厂不预填任何服务商，Base URL、Key 和模型名都由你在设置页填写；可以接 DeepSeek / OpenAI 等云端服务，或本机的 Ollama、LM Studio、vLLM、llama.cpp server——地址可以只填 base URL，如 `http://127.0.0.1:11434/v1`，本地服务的 API Key 可留空；不支持 `response_format: json_object` 的服务会自动降级重试）。拆解结果里每个角色可带一句可选的 `voiceDescription`（给 Breeze 音色设计用的声音描述）；打开角色音色设计时，这句描述会预填到描述框，可以直接改。在设置页填写 Base URL、API Key（如需要）和模型名称后，可用“测试连接”发起一次很短的真实请求验证（20 秒超时，结果区分 Key 错误 / 地址或模型名错误 / 连不上 / 其他上游错误，见 `docs/openapi.yaml` 的 `TestLlmResult`）。API Key 只保存在本机，不会回传给浏览器（界面只显示末 3 位，如 `···abc`）；更换地址后需要重新填写 Key，已保存的 Key 不会发给新地址——语音合成和音效生成的凭证、以及自定义请求头里的密钥也按各自的接口地址遵循同一规则。语音引擎（Demo / 豆包 / Breeze / 自定义）的地址、Key 和参数按引擎分别保存（配置文件里的 `ttsProviders`），切换引擎不会清空其他引擎的设置，切回去即可继续用；上面的“换地址清 Key”规则只在同一个引擎内生效。旧版本的配置第一次读取时会自动迁移，不丢数据。长篇原文按段落分块处理（兼容单换行分段的网文格式），并携带已经确认的角色表来保持人物 ID 连续。拆解的输出是体量很大的 JSON（每句台词都带完整导演参数），请求会显式要求 8192 token 输出——请选择输出上限不低于它的模型；若任务报“输出被截断”，请换用输出上限更大的模型，或分章导入减少单段篇幅。
 
@@ -244,10 +250,10 @@ npm run test:e2e  # 沙箱端到端：真实起服务、走完生成/一键成�
 声音事件（环境声/音效/音乐）的供给来自三条路径，统一在场景内的「获取素材」选择器中收拢：
 
 - **推荐**：按事件描述文本做规则匹配（同义词表 + 词频加权 + 类型门槛 + 全项目使用一致性加成），给出最匹配的候选；纯本地计算，无需密钥。
-- **内置素材库**：随应用分发 20 条 CC0 素材（环境声场、动作音效、音乐情绪床，`server/builtin-assets/`），启动时登记进媒体目录，素材页与选择器中可直接试听、绑定；内置素材为共享只读资源，不可删除。当前清单由 `scripts/build-builtin-assets.mjs` 程序合成（仓库自有内容），未来引入外部素材时只允许 CC0 或已获商用授权的内容，并需在 `manifest.json` 中登记授权信息。
-- **AI 生成 / 本地导入**：音效与音乐生成在设置页单独配置（演示引擎离线可用，或用请求体模板接入任意 text-to-SFX 服务，变量为 `{{prompt}}`、`{{durationSec}}`、`{{type}}`、`{{model}}`）。生成走持久任务管线，按“描述 + 时长 + 类型”内容寻址缓存，同一描述重复生成直接命中。本地导入支持 MP3/WAV/OGG/M4A/FLAC。
+- **内置素材库**：随应用分发 **60 条** CC0 素材（20 条环境声场、26 条动作音效、14 条音乐情绪床，`server/builtin-assets/`），启动时登记进媒体目录，素材页与选择器中可直接试听、绑定；内置素材为共享只读资源，不可删除。当前清单由 `scripts/build-builtin-assets.mjs` 程序合成（仓库自有内容），未来引入外部素材时只允许 CC0 或已获商用授权的内容，并需在 `manifest.json` 中登记授权信息。
+- **AI 生成 / 本地导入**：音效与音乐生成在设置页单独配置并支持「测试连接」实时试听（演示引擎离线可用，或用请求体模板接入任意 text-to-SFX 服务，变量为 `{{prompt}}`、`{{durationSec}}`、`{{type}}`、`{{model}}`）。生成走持久任务管线，按“描述 + 时长 + 类型”内容寻址缓存，同一描述重复生成直接命中。本地导入支持 MP3/WAV/OGG/M4A/FLAC。
 
-整集导出会自动生成《来源清单》：内置（CC0）、AI 生成（附描述与所用服务）、本地导入分组列出，随 MP3 一起下载。
+整集、分集与单场导出会自动随片生成同步字幕（`.srt` / `.lrc`）与《来源清单》（内置 CC0、AI 生成、本地导入分组列出）。
 
 ## 本地数据
 
@@ -271,13 +277,14 @@ npm run test:e2e  # 沙箱端到端：真实起服务、走完生成/一键成�
 
 生成、小说拆解和整集导出均使用持久任务。服务重启后未完成任务会重新进入队列；相同模型、音色、文本和表演参数会复用已有音频缓存。缓存体积超过设置中的上限（默认 50 GB）时，最久未被复用的缓存会被清理；仍被项目引用的音频文件不会被删除，后续命中时会从磁盘重新登记回缓存索引，不会重复调用模型。
 
-## 制作中心
+## 制作中心与作品管理
 
-- 混音编排：为对白、音乐、环境声和音效设置入点、持续时间、增益、声像、淡入淡出与循环。对白未填写入点时自动顺排。
-- 自动闪避：音乐与环境声进入对白区间时，由 FFmpeg 侧链压缩自动降低电平。
-- 整集导出：按场景顺序渲染中间文件，最终统一到目标 LUFS、-1 dBTP、MP3 192 kbps；中间文件在导出完成后自动清理。
-- 任务历史：保留小说拆解、语音生成和整集导出的进度，可取消和重试失败任务。
-- 发音词典：项目级原文替换规则在语音合成前生效，替换结果参与音频缓存键计算。
+- **作品中心与磁盘清理**：统一管理多个作品（搜索、重命名、归档/恢复、彻底删除）、全站成片导出历史（MP3 / M4B / MP4）与一键安全磁盘清理（严格保护活跃/归档作品引用音频、自定义封面、跨作品个人声优库与内置素材）。
+- **混音编排**：支持四档说话距离声学建模、静态与动态左右声像扫掠（`pan` → `panEnd`）、负间隔抢白叠音（低至 `-2s`）、场景间等功率交叉淡化，以及对白触发的声床侧链闪避（动作音效独立总线不闪避）。
+- **分集编排与单章重拆**：支持自动或手动将长篇场景划为分集并按集导出；已导入章节与单场可原地重新拆解并保留角色表与已锁定音色。
+- **分发成片（字幕 / M4B / MP4 视频）**：支持毫秒级同步字幕（`.srt` / `.lrc` / `.vtt` 即时下载预览）、带场景章节与内置封面的 M4B 有声书（AAC 192k），以及 16:9 / 9:16 / 1:1 三画幅封面 + 动态波形 + 硬烧录/软字幕 MP4 视频成片（H.264 + AAC）。
+- **声纹体检与审听修句**：离线声学声纹漂移检测、跨作品个人声优库、角色合并、参考音版本历史回滚与多版本「换一条」审听。
+- **任务历史与发音词典**：保留小说拆解、语音生成和各类导出的持久任务进度，支持取消与断点重试；项目级发音词典在合成前生效并参与音频缓存键计算。
 
 ## 安全边界
 

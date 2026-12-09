@@ -4,7 +4,8 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { runtimePaths } from './media-store.js';
-import { sanitizeCharacters } from './character-meta.js';
+import { normalizeAge, normalizeGender, sanitizeCharacters } from './character-meta.js';
+import { normalizeEpisodes } from '../shared/episodes.mjs';
 
 const DATABASE_PATH = path.join(path.dirname(runtimePaths.MEDIA_DIR), 'shengchang.sqlite');
 mkdirSync(path.dirname(DATABASE_PATH), { recursive: true });
@@ -76,11 +77,70 @@ database.exec(`
     PRIMARY KEY(book_id, chapter_index),
     FOREIGN KEY(book_id) REFERENCES book_imports(id) ON DELETE CASCADE
   );
+  CREATE TABLE IF NOT EXISTS voice_library (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    audio_hash TEXT NOT NULL,
+    audio_url TEXT NOT NULL,
+    transcript TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    gender TEXT NOT NULL DEFAULT '未知',
+    age TEXT NOT NULL DEFAULT '未知',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'design',
+    seed INTEGER,
+    duration_ms INTEGER,
+    f0_hz REAL,
+    is_default_narrator INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_voice_library_updated ON voice_library(updated_at DESC);
+  CREATE TABLE IF NOT EXISTS audio_features (
+    audio_hash TEXT NOT NULL,
+    method TEXT NOT NULL,
+    feature_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(audio_hash, method)
+  );
+  CREATE TABLE IF NOT EXISTS project_exports (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    episode_id TEXT NOT NULL DEFAULT '',
+    scene_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL,
+    url TEXT NOT NULL,
+    attribution_url TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    scene_count INTEGER NOT NULL DEFAULT 0,
+    track_count INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    lufs REAL,
+    target_lufs REAL,
+    stale_line_count INTEGER,
+    task_id TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_project_exports_project ON project_exports(project_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_project_exports_file ON project_exports(project_id, filename);
 `);
 // 0005：created_at 只表示“这条缓存何时生成”；命中时只更新 last_used_at（LRU 用）。
 if (!database.prepare('PRAGMA table_info(audio_cache)').all().some((column) => column.name === 'last_used_at')) {
   database.exec('ALTER TABLE audio_cache ADD COLUMN last_used_at INTEGER');
 }
+// v0.3.0：记录每章拆出的场景 ID，供单章原地重拆精准定位旧场景。
+if (!database.prepare('PRAGMA table_info(book_chapters)').all().some((column) => column.name === 'imported_scene_ids_json')) {
+  database.exec("ALTER TABLE book_chapters ADD COLUMN imported_scene_ids_json TEXT NOT NULL DEFAULT '[]'");
+}
+// v0.3.0 路线 5：成片历史扩展格式（mp3/m4b/mp4）、伴随字幕链接（srt/lrc）与分发元信息。
+const exportCols = new Set(database.prepare('PRAGMA table_info(project_exports)').all().map((column) => column.name));
+if (!exportCols.has('format')) database.exec("ALTER TABLE project_exports ADD COLUMN format TEXT NOT NULL DEFAULT 'mp3'");
+if (!exportCols.has('srt_url')) database.exec("ALTER TABLE project_exports ADD COLUMN srt_url TEXT NOT NULL DEFAULT ''");
+if (!exportCols.has('lrc_url')) database.exec("ALTER TABLE project_exports ADD COLUMN lrc_url TEXT NOT NULL DEFAULT ''");
+if (!exportCols.has('meta_json')) database.exec("ALTER TABLE project_exports ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'");
 
 function parseJson(value, fallback) {
   try { return JSON.parse(value); } catch { return fallback; }
@@ -101,14 +161,45 @@ function projectRow(row) {
   state.voiceMap ||= {};
   state.pronunciationDictionary ||= [];
   state.voiceReferences ||= {};
+  state.voiceReferenceHistory ||= {};
   state.lineTakes ||= {};
-  return { id: row.id, name: row.name, genre: row.genre, sourceFilename: row.source_filename, sourceText: row.source_text, state, createdAt: row.created_at, updatedAt: row.updated_at };
+  state.episodes = normalizeEpisodes(state.episodes || [], state.scenes || []);
+  return { id: row.id, name: row.name, genre: row.genre, sourceFilename: row.source_filename, sourceText: row.source_text, archived: Boolean(row.archived), state, createdAt: row.created_at, updatedAt: row.updated_at };
 }
 
-export function listProjects() {
-  return database.prepare('SELECT id,name,genre,state_json,source_filename,created_at,updated_at FROM projects WHERE archived=0 ORDER BY updated_at DESC').all().map((row) => {
+export function listProjects({ includeArchived = false } = {}) {
+  const sql = includeArchived
+    ? 'SELECT id,name,genre,state_json,source_filename,archived,created_at,updated_at FROM projects ORDER BY archived ASC, updated_at DESC'
+    : 'SELECT id,name,genre,state_json,source_filename,archived,created_at,updated_at FROM projects WHERE archived=0 ORDER BY updated_at DESC';
+  const exportCounts = new Map();
+  for (const row of database.prepare('SELECT project_id, COUNT(*) AS count, MAX(created_at) AS last_at FROM project_exports GROUP BY project_id').all()) {
+    exportCounts.set(row.project_id, { count: Number(row.count) || 0, lastAt: row.last_at ?? null });
+  }
+  return database.prepare(sql).all().map((row) => {
     const project = projectRow(row);
-    return { ...project, state: undefined, sceneCount: project.state.scenes?.length || 0 };
+    const scenes = project.state.scenes || [];
+    let dialogueCount = 0;
+    let voicedDialogueCount = 0;
+    for (const scene of scenes) {
+      for (const line of scene.lines || []) {
+        if (line.type !== 'dialogue') continue;
+        dialogueCount += 1;
+        if (line.audioUrl) voicedDialogueCount += 1;
+      }
+    }
+    const exp = exportCounts.get(project.id) || { count: 0, lastAt: null };
+    return {
+      ...project,
+      state: undefined,
+      sceneCount: scenes.length,
+      episodeCount: project.state.episodes?.length || 0,
+      characterCount: project.state.characters?.length || 0,
+      lockedVoiceCount: Object.keys(project.state.voiceReferences || {}).length,
+      dialogueCount,
+      voicedDialogueCount,
+      exportCount: exp.count,
+      lastExportAt: exp.lastAt,
+    };
   });
 }
 
@@ -135,7 +226,7 @@ export function createProject({ name = '未命名作品', genre = '', state = { 
 // between load and save would otherwise be erased by a stale snapshot. Keep
 // whatever the server already has, and mark a clip stale (instead of deleting
 // it) when the text it was synthesized from has changed.
-const AUDIO_FIELDS = ['audioUrl', 'audioMime', 'audioHash', 'generatedAt', 'synthesizedText', 'audioEngine', 'audioSeed', 'audioText', 'renderSeed'];
+const AUDIO_FIELDS = ['audioUrl', 'audioMime', 'audioHash', 'generatedAt', 'synthesizedText', 'audioEngine', 'audioSeed', 'audioText', 'renderSeed', 'voiceDrift'];
 
 function mergeServerOwnedAudio(incomingState, currentState) {
   const currentLines = new Map();
@@ -167,11 +258,20 @@ export function updateProject(id, patch) {
   const currentState = parseJson(current.state_json, {});
   let state = patch.state ?? currentState;
   if (patch.state && !patch.trustedAudio) state = mergeServerOwnedAudio(patch.state, currentState);
-  // 角色参考音（voiceReferences）只由服务端锁定接口写入；浏览器保存的旧快照不能覆盖。
+  // 角色参考音（voiceReferences / voiceReferenceHistory）只由服务端锁定接口写入；浏览器保存的旧快照不能覆盖。
   // 单句试听（lineTakes）同理，只由服务端生成/采用接口写入。
-  if (patch.state && !patch.trustedAudio) state = { ...state, voiceReferences: currentState.voiceReferences || {}, lineTakes: currentState.lineTakes || {} };
+  if (patch.state && !patch.trustedAudio) {
+    state = {
+      ...state,
+      voiceReferences: currentState.voiceReferences || {},
+      voiceReferenceHistory: currentState.voiceReferenceHistory || {},
+      lineTakes: currentState.lineTakes || {},
+    };
+  }
   // 角色性别/年龄：校验枚举；浏览器保存时来源由服务端推断（见 character-meta.js）。
   if (patch.state && Array.isArray(state.characters)) state = { ...state, characters: sanitizeCharacters(state.characters, currentState.characters, { trusted: Boolean(patch.trustedAudio) }) };
+  // 分集列表自动过滤掉已删除的场景 ID，保证数据一致。
+  if (patch.state && Array.isArray(state.episodes)) state = { ...state, episodes: normalizeEpisodes(state.episodes, state.scenes || []) };
   database.prepare('UPDATE projects SET name=?,genre=?,source_filename=?,source_text=?,state_json=?,updated_at=? WHERE id=?').run(
     patch.name ?? current.name,
     patch.genre ?? current.genre,
@@ -185,7 +285,28 @@ export function updateProject(id, patch) {
 
 export function archiveProject(id) {
   const result = database.prepare('UPDATE projects SET archived=1,updated_at=? WHERE id=?').run(Date.now(), id);
-  if (!result.changes) throw new Error('项目不存在');
+  if (!result.changes) throw Object.assign(new Error('项目不存在'), { status: 404, code: 'PROJECT_NOT_FOUND' });
+}
+
+export function restoreProject(id) {
+  const result = database.prepare('UPDATE projects SET archived=0,updated_at=? WHERE id=?').run(Date.now(), id);
+  if (!result.changes) throw Object.assign(new Error('项目不存在'), { status: 404, code: 'PROJECT_NOT_FOUND' });
+  return getProject(id);
+}
+
+export function hasActiveTasks(projectId = '') {
+  if (projectId) {
+    return Boolean(database.prepare("SELECT 1 FROM tasks WHERE project_id=? AND status IN ('queued','running') LIMIT 1").get(projectId));
+  }
+  return Boolean(database.prepare("SELECT 1 FROM tasks WHERE status IN ('queued','running') LIMIT 1").get());
+}
+
+export function deleteProjectPermanently(id) {
+  const existing = getProject(id);
+  if (!existing) throw Object.assign(new Error('项目不存在'), { status: 404, code: 'PROJECT_NOT_FOUND' });
+  if (hasActiveTasks(id)) throw Object.assign(new Error('该项目仍有运行或排队中的任务，请取消或等待完成后再彻底删除'), { status: 409, code: 'PROJECT_HAS_ACTIVE_TASKS' });
+  database.prepare('DELETE FROM projects WHERE id=?').run(id);
+  return existing;
 }
 
 export function createPersistentTask({ kind, projectId, sceneId = '', payload }) {
@@ -290,6 +411,7 @@ function bookChapterSummary(row) {
     charCount: row.char_count,
     importedAt: row.imported_at ?? null,
     importedSceneCount: row.imported_scene_count || 0,
+    importedSceneIds: parseJson(row.imported_scene_ids_json || '[]', []),
     taskId: row.task_id || '',
     lastError: row.last_error || '',
   };
@@ -298,7 +420,7 @@ function bookChapterSummary(row) {
 export function getBookImport(id) {
   const book = bookRow(database.prepare('SELECT * FROM book_imports WHERE id=?').get(id));
   if (!book) return null;
-  const chapters = database.prepare('SELECT chapter_index,title,char_count,imported_at,imported_scene_count,task_id,last_error FROM book_chapters WHERE book_id=? ORDER BY chapter_index').all(id).map(bookChapterSummary);
+  const chapters = database.prepare('SELECT chapter_index,title,char_count,imported_at,imported_scene_count,imported_scene_ids_json,task_id,last_error FROM book_chapters WHERE book_id=? ORDER BY chapter_index').all(id).map(bookChapterSummary);
   const importedCount = chapters.filter((chapter) => chapter.importedAt).length;
   return { ...book, chapterCount: chapters.length, importedCount, remainingCount: chapters.length - importedCount, chapters };
 }
@@ -343,14 +465,28 @@ export function createBookImport({ projectId, sourceHash, filename = '', format 
 }
 
 export function getBookChapter(bookId, index) {
-  const row = database.prepare('SELECT chapter_index,title,text,char_count,imported_at,imported_scene_count,task_id,last_error FROM book_chapters WHERE book_id=? AND chapter_index=?').get(bookId, index);
+  const row = database.prepare('SELECT chapter_index,title,text,char_count,imported_at,imported_scene_count,imported_scene_ids_json,task_id,last_error FROM book_chapters WHERE book_id=? AND chapter_index=?').get(bookId, index);
   if (!row) return null;
   return { ...bookChapterSummary(row), text: row.text };
 }
 
-export function markBookChapterImported(bookId, index, { taskId = '', sceneCount = 0 } = {}) {
-  database.prepare('UPDATE book_chapters SET imported_at=?, imported_scene_count=?, task_id=?, last_error=? WHERE book_id=? AND chapter_index=?')
-    .run(Date.now(), Number(sceneCount) || 0, String(taskId || ''), '', bookId, index);
+export function updateBookChapterText(bookId, index, text) {
+  const clean = String(text ?? '');
+  database.prepare('UPDATE book_chapters SET text=?, char_count=? WHERE book_id=? AND chapter_index=?')
+    .run(clean, clean.length, bookId, index);
+  database.prepare('UPDATE book_imports SET updated_at=? WHERE id=?').run(Date.now(), bookId);
+  return getBookChapter(bookId, index);
+}
+
+export function markBookChapterImported(bookId, index, { taskId = '', sceneCount = 0, sceneIds = null } = {}) {
+  const ids = Array.isArray(sceneIds) ? sceneIds.map((id) => String(id || '')).filter(Boolean) : null;
+  if (ids !== null) {
+    database.prepare('UPDATE book_chapters SET imported_at=?, imported_scene_count=?, imported_scene_ids_json=?, task_id=?, last_error=? WHERE book_id=? AND chapter_index=?')
+      .run(Date.now(), Number(sceneCount) || ids.length, JSON.stringify(ids), String(taskId || ''), '', bookId, index);
+  } else {
+    database.prepare('UPDATE book_chapters SET imported_at=?, imported_scene_count=?, task_id=?, last_error=? WHERE book_id=? AND chapter_index=?')
+      .run(Date.now(), Number(sceneCount) || 0, String(taskId || ''), '', bookId, index);
+  }
   database.prepare('UPDATE book_imports SET updated_at=? WHERE id=?').run(Date.now(), bookId);
 }
 
@@ -363,6 +499,254 @@ export function markBookChapterFailed(bookId, index, error) {
 // 删记录不删已导入的场景；用户只是不想再看到这本书的导入进度。
 export function deleteBookImport(id) {
   return Boolean(database.prepare('DELETE FROM book_imports WHERE id=?').run(id).changes);
+}
+
+// --- 跨作品个人声优库（voice_library）-----------------------------------------
+// 全局共享的角色参考音资产，复用 MEDIA_DIR/ref-<audioHash>.wav。
+// 最多只有一条记录可标为默认旁白（is_default_narrator = 1），供新作品一键成片自动复用。
+
+function sanitizeTags(tags) {
+  if (!Array.isArray(tags)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of tags) {
+    const text = String(item || '').trim().slice(0, 24);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function voiceLibraryRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    audioHash: row.audio_hash,
+    audioUrl: row.audio_url,
+    transcript: row.transcript,
+    description: row.description || '',
+    gender: normalizeGender(row.gender),
+    age: normalizeAge(row.age),
+    tags: sanitizeTags(parseJson(row.tags_json, [])),
+    source: row.source === 'upload' ? 'upload' : 'design',
+    seed: Number.isSafeInteger(row.seed) ? row.seed : null,
+    durationMs: Number.isFinite(row.duration_ms) ? row.duration_ms : null,
+    f0Hz: Number.isFinite(row.f0_hz) ? row.f0_hz : null,
+    isDefaultNarrator: Boolean(row.is_default_narrator),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listVoiceLibrary() {
+  return database.prepare('SELECT * FROM voice_library ORDER BY is_default_narrator DESC, updated_at DESC').all().map(voiceLibraryRow);
+}
+
+export function getVoiceLibraryItem(id) {
+  return voiceLibraryRow(database.prepare('SELECT * FROM voice_library WHERE id=?').get(String(id || '')));
+}
+
+export function getDefaultNarratorVoice() {
+  return voiceLibraryRow(database.prepare('SELECT * FROM voice_library WHERE is_default_narrator=1 ORDER BY updated_at DESC LIMIT 1').get());
+}
+
+export function createVoiceLibraryItem({ name, audioHash, audioUrl, transcript, description = '', gender = '未知', age = '未知', tags = [], source = 'design', seed = null, durationMs = null, f0Hz = null, isDefaultNarrator = false }) {
+  const id = randomUUID();
+  const now = Date.now();
+  const cleanName = String(name || '').trim().slice(0, 60) || '未命名声优';
+  const defaultFlag = isDefaultNarrator ? 1 : 0;
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    if (defaultFlag) database.prepare('UPDATE voice_library SET is_default_narrator=0 WHERE is_default_narrator=1').run();
+    database.prepare(`
+      INSERT INTO voice_library(id,name,audio_hash,audio_url,transcript,description,gender,age,tags_json,source,seed,duration_ms,f0_hz,is_default_narrator,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      id, cleanName, String(audioHash), String(audioUrl), String(transcript),
+      String(description || '').slice(0, 500),
+      normalizeGender(gender), normalizeAge(age),
+      JSON.stringify(sanitizeTags(tags)),
+      source === 'upload' ? 'upload' : 'design',
+      Number.isSafeInteger(seed) ? seed : null,
+      Number.isFinite(durationMs) ? Math.round(durationMs) : null,
+      Number.isFinite(f0Hz) ? Math.round(f0Hz * 10) / 10 : null,
+      defaultFlag, now, now,
+    );
+    database.exec('COMMIT');
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
+  return getVoiceLibraryItem(id);
+}
+
+export function updateVoiceLibraryItem(id, patch = {}) {
+  const current = getVoiceLibraryItem(id);
+  if (!current) return null;
+  const now = Date.now();
+  const nextName = patch.name !== undefined ? (String(patch.name || '').trim().slice(0, 60) || current.name) : current.name;
+  const nextDescription = patch.description !== undefined ? String(patch.description || '').slice(0, 500) : current.description;
+  const nextGender = patch.gender !== undefined ? normalizeGender(patch.gender) : current.gender;
+  const nextAge = patch.age !== undefined ? normalizeAge(patch.age) : current.age;
+  const nextTags = patch.tags !== undefined ? sanitizeTags(patch.tags) : current.tags;
+  const nextDefault = patch.isDefaultNarrator !== undefined ? (patch.isDefaultNarrator ? 1 : 0) : (current.isDefaultNarrator ? 1 : 0);
+  const nextF0 = patch.f0Hz !== undefined ? (Number.isFinite(patch.f0Hz) ? Math.round(patch.f0Hz * 10) / 10 : null) : current.f0Hz;
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    if (nextDefault) database.prepare('UPDATE voice_library SET is_default_narrator=0 WHERE is_default_narrator=1 AND id<>?').run(current.id);
+    database.prepare('UPDATE voice_library SET name=?,description=?,gender=?,age=?,tags_json=?,f0_hz=?,is_default_narrator=?,updated_at=? WHERE id=?')
+      .run(nextName, nextDescription, nextGender, nextAge, JSON.stringify(nextTags), nextF0, nextDefault, now, current.id);
+    database.exec('COMMIT');
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
+  return getVoiceLibraryItem(current.id);
+}
+
+export function deleteVoiceLibraryItem(id) {
+  const current = getVoiceLibraryItem(id);
+  if (!current) return null;
+  database.prepare('DELETE FROM voice_library WHERE id=?').run(current.id);
+  return current;
+}
+
+// 检查一个参考音频文件名（ref-<hash>.wav）是否仍被任意作品（含归档）或声优库引用。
+export function isVoiceFileReferenced(filename) {
+  const base = path.basename(String(filename || ''));
+  if (!base) return false;
+  const inLib = database.prepare('SELECT 1 FROM voice_library WHERE audio_url=? LIMIT 1').get(`/media/${base}`);
+  if (inLib) return true;
+  const rows = database.prepare('SELECT state_json FROM projects').all();
+  for (const row of rows) {
+    const state = parseJson(row.state_json, {});
+    for (const ref of Object.values(state.voiceReferences || {})) {
+      if (ref?.audioUrl && path.basename(ref.audioUrl) === base) return true;
+    }
+    for (const list of Object.values(state.voiceReferenceHistory || {})) {
+      if (Array.isArray(list) && list.some((ref) => ref?.audioUrl && path.basename(ref.audioUrl) === base)) return true;
+    }
+  }
+  return false;
+}
+
+// --- 声学特征缓存（audio_features）-------------------------------------------
+export function getAudioFeature(audioHash, method) {
+  const row = database.prepare('SELECT feature_json FROM audio_features WHERE audio_hash=? AND method=?').get(String(audioHash || ''), String(method || ''));
+  return row ? parseJson(row.feature_json, null) : null;
+}
+
+export function saveAudioFeature(audioHash, method, feature) {
+  if (!audioHash || !method || !feature) return;
+  database.prepare('INSERT OR REPLACE INTO audio_features(audio_hash,method,feature_json,created_at) VALUES(?,?,?,?)')
+    .run(String(audioHash), String(method), JSON.stringify(feature), Date.now());
+}
+
+export function pruneAudioFeatures(keepKeys) {
+  if (!(keepKeys instanceof Set)) return 0;
+  const rows = database.prepare('SELECT audio_hash, method FROM audio_features').all();
+  let removed = 0;
+  const del = database.prepare('DELETE FROM audio_features WHERE audio_hash=? AND method=?');
+  for (const row of rows) {
+    if (!keepKeys.has(row.audio_hash)) {
+      del.run(row.audio_hash, row.method);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+// --- 成片导出历史（project_exports）-------------------------------------------
+function inferExportFormat(filename, format) {
+  if (['mp3', 'm4b', 'mp4'].includes(format)) return format;
+  const lower = String(filename || '').toLowerCase();
+  if (lower.endsWith('.m4b')) return 'm4b';
+  if (lower.endsWith('.mp4')) return 'mp4';
+  return 'mp3';
+}
+
+function projectExportRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    scope: row.scope,
+    format: inferExportFormat(row.filename, row.format),
+    episodeId: row.episode_id || '',
+    sceneId: row.scene_id || '',
+    title: row.title || '',
+    filename: row.filename,
+    url: row.url,
+    attributionUrl: row.attribution_url || '',
+    srtUrl: row.srt_url || '',
+    lrcUrl: row.lrc_url || '',
+    meta: parseJson(row.meta_json || '{}', {}),
+    durationMs: Number(row.duration_ms) || 0,
+    sceneCount: Number(row.scene_count) || 0,
+    trackCount: Number(row.track_count) || 0,
+    sizeBytes: Number(row.size_bytes) || 0,
+    lufs: Number.isFinite(row.lufs) ? row.lufs : null,
+    targetLufs: Number.isFinite(row.target_lufs) ? row.target_lufs : null,
+    staleLineCount: Number.isInteger(row.stale_line_count) ? row.stale_line_count : null,
+    taskId: row.task_id || '',
+    createdAt: row.created_at,
+  };
+}
+
+// 同一项目覆盖同一个输出文件名时复用/替换旧记录，避免导出历史出现指向已被覆盖文件的重复行。
+export function recordProjectExport({
+  projectId, scope = 'full', format = '', episodeId = '', sceneId = '', title = '',
+  filename, url, attributionUrl = '', srtUrl = '', lrcUrl = '', meta = null,
+  durationMs = 0, sceneCount = 0, trackCount = 0, sizeBytes = 0, lufs = null,
+  targetLufs = null, staleLineCount = null, taskId = '', createdAt = Date.now(),
+}) {
+  if (!projectId || !filename || !url) return null;
+  const existing = database.prepare('SELECT id FROM project_exports WHERE project_id=? AND filename=?').get(projectId, filename);
+  const id = existing?.id || randomUUID();
+  const normalizedFormat = inferExportFormat(filename, format);
+  database.prepare(`
+    INSERT OR REPLACE INTO project_exports(
+      id,project_id,scope,format,episode_id,scene_id,title,filename,url,attribution_url,srt_url,lrc_url,meta_json,
+      duration_ms,scene_count,track_count,size_bytes,lufs,target_lufs,stale_line_count,task_id,created_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `).run(
+    id, projectId, String(scope || 'full'), normalizedFormat, String(episodeId || ''), String(sceneId || ''),
+    String(title || ''), String(filename), String(url), String(attributionUrl || ''),
+    String(srtUrl || ''), String(lrcUrl || ''), JSON.stringify(meta && typeof meta === 'object' ? meta : {}),
+    Math.max(0, Math.round(Number(durationMs) || 0)),
+    Math.max(0, Math.round(Number(sceneCount) || 0)),
+    Math.max(0, Math.round(Number(trackCount) || 0)),
+    Math.max(0, Math.round(Number(sizeBytes) || 0)),
+    Number.isFinite(lufs) ? lufs : null,
+    Number.isFinite(targetLufs) ? targetLufs : null,
+    Number.isInteger(staleLineCount) ? staleLineCount : null,
+    String(taskId || ''),
+    Number(createdAt) || Date.now(),
+  );
+  return getProjectExport(id);
+}
+
+export function getProjectExport(id) {
+  return projectExportRow(database.prepare('SELECT * FROM project_exports WHERE id=?').get(String(id || '')));
+}
+
+export function listProjectExports(projectId = '') {
+  const rows = projectId
+    ? database.prepare('SELECT * FROM project_exports WHERE project_id=? ORDER BY created_at DESC').all(projectId)
+    : database.prepare('SELECT * FROM project_exports ORDER BY created_at DESC').all();
+  return rows.map(projectExportRow);
+}
+
+export function deleteProjectExportRecord(id) {
+  return Boolean(database.prepare('DELETE FROM project_exports WHERE id=?').run(String(id || '')).changes);
+}
+
+export function deleteAllProjectExportRecords(projectId = '') {
+  if (projectId) return database.prepare('DELETE FROM project_exports WHERE project_id=?').run(projectId).changes;
+  return database.prepare('DELETE FROM project_exports').run().changes;
 }
 
 // Every field that can change the synthesized audio must participate here;

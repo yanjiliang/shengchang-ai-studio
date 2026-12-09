@@ -316,10 +316,36 @@ describe('锁定参考音', () => {
     assert.deepEqual(getProject(projectId).state.voiceReferences, current.state.voiceReferences);
   });
 
-  test('ASR 转写：501 ASR_NOT_IMPLEMENTED', async () => {
-    const result = await postJson(roleUrl('tangseng', '/voice-reference/transcribe'), {});
-    assert.equal(result.status, 501);
-    assert.equal(result.body.code, 'ASR_NOT_IMPLEMENTED');
+  test('ASR 转写路由：校验 multipart 表单，并通过 OpenAI 兼容 ASR 服务返回逐字原话与短音频警告', async () => {
+    const badJson = await postJson(roleUrl('tangseng', '/voice-reference/transcribe'), {});
+    assert.equal(badJson.status, 400);
+    assert.equal(badJson.body.code, 'REFERENCE_BAD_FORM');
+
+    const http = await import('node:http');
+    const asrServer = http.createServer(async (req, res) => {
+      for await (const _chunk of req) { /* drain */ }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ text: '贫僧自东土大唐而来。' }));
+    });
+    await new Promise((resolve) => asrServer.listen(0, '127.0.0.1', resolve));
+    const asrOrigin = `http://127.0.0.1:${asrServer.address().port}`;
+    const prevConfig = await readConfig();
+    try {
+      await writeConfig({ ...prevConfig, asrProvider: 'openai-whisper', asrEndpoint: `${asrOrigin}/v1/audio/transcriptions`, asrModel: 'whisper-1', asrLanguage: 'zh' });
+      const form = new FormData();
+      form.append('file', new Blob([toneWav(6)], { type: 'audio/wav' }), 'ref-6s.wav');
+      const res = await fetch(`${base}${roleUrl('tangseng', '/voice-reference/transcribe')}`, { method: 'POST', body: form });
+      const body = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(body));
+      assert.equal(body.transcript, '贫僧自东土大唐而来。');
+      assert.equal(body.engine, 'openai-whisper');
+      assert.ok(body.durationMs >= 5500 && body.durationMs <= 6500);
+      assert.equal(body.warnings.length, 1);
+      assert.equal(body.warnings[0].code, 'REFERENCE_SHORT');
+    } finally {
+      await writeConfig(prevConfig);
+      await new Promise((resolve) => asrServer.close(resolve));
+    }
   });
 });
 

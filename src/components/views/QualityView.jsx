@@ -5,10 +5,11 @@ function Metric({ label, value }) {
   return <div className="quality-metric"><span>{label}</span><strong>{value}%</strong><div><i style={{ width: `${value}%` }} /></div></div>;
 }
 
-export function QualityView({ report, stages, onToast, onExport, onOpenProduction, onOpenView, onLocateLine, onOpenVoices, onOpenSounds, onGenerateMissing, onRegenerateStale, generating, exporting, exportLocked = false }) {
+export function QualityView({ report, stages, onToast, onExport, onOpenProduction, onOpenDriftReview = null, onOpenView, onLocateLine, onOpenVoices, onOpenSounds, onGenerateMissing, onRegenerateStale, generating, exporting, exportLocked = false }) {
   const issueAction = (issue) => {
     if (issue.id === 'coverage') return onGenerateMissing;
     if (issue.id === 'stale') return onRegenerateStale;
+    if (issue.id === 'drift') return onOpenDriftReview || onOpenProduction;
     if (issue.id === 'media') return onOpenProduction;
     if (issue.id === 'voices') return onOpenVoices;
     if (issue.id === 'sounds') return onOpenSounds;
@@ -17,6 +18,7 @@ export function QualityView({ report, stages, onToast, onExport, onOpenProductio
   const issueLabel = (issue) => {
     if (issue.id === 'coverage') return generating ? '正在补全' : '补全对白';
     if (issue.id === 'stale') return generating ? '正在生成' : '重新生成';
+    if (issue.id === 'drift') return '去审听修句';
     if (issue.id === 'media') return '查看制作';
     if (issue.id === 'voices') return '配置音色';
     if (issue.id === 'sounds') return '绑定素材';

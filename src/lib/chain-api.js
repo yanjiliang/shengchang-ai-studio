@@ -7,8 +7,9 @@ export class ApiError extends Error {
   constructor(message, status, payload) { super(message); this.status = status; this.payload = payload; this.code = payload?.code || ''; }
 }
 
-// openapi 里没有对应接口的能力。
-export const capabilities = Object.freeze({ unlockReference: false, referenceHistory: false, undoRemix: false, takeTextOverride: false });
+// 服务端能力开关：unlockReference / referenceHistory / transcribeReference 已实现并接入 openapi；
+// undoRemix / takeTextOverride 仍为前端占位。
+export const capabilities = Object.freeze({ unlockReference: true, referenceHistory: true, transcribeReference: true, undoRemix: false, takeTextOverride: false });
 
 const enc = encodeURIComponent;
 const finalStatus = (status) => ['cancelled', 'completed', 'failed'].includes(status);
@@ -22,11 +23,24 @@ export function breezeHealthPayload(health = {}) {
 
 // LineTakes → { takes, activeTakeId, currentAudioUrl, audioSeed, line }。
 // 原版音频（批量生成的那条）不在 takes 里：acceptedTakeId 为空时补一条 original，只用来对比。
+function driftFromLine(voiceDrift) {
+  if (!voiceDrift || !Number.isFinite(voiceDrift.dOwn)) return null;
+  return {
+    dOwn: voiceDrift.dOwn,
+    dNearest: voiceDrift.dNearest ?? null,
+    score: voiceDrift.score ?? null,
+    flagged: Boolean(voiceDrift.flagged),
+    nearest: voiceDrift.nearestRoleId || null,
+    method: voiceDrift.method || '',
+  };
+}
+
 export function normalizeLineTakes(payload = {}) {
   const takes = (payload.takes || []).map((take) => ({ ...take, status: 'ready' }));
   const activeTakeId = payload.acceptedTakeId || null;
+  const originalDrift = driftFromLine(payload.currentVoiceDrift || payload.line?.voiceDrift);
   const original = !activeTakeId && payload.currentAudioUrl && !takes.some((take) => take.audioUrl === payload.currentAudioUrl)
-    ? [{ takeId: 'original', original: true, audioUrl: payload.currentAudioUrl, seed: payload.audioSeed ?? null, status: 'ready', createdAt: 0 }] : [];
+    ? [{ takeId: 'original', original: true, audioUrl: payload.currentAudioUrl, seed: payload.audioSeed ?? null, ...(originalDrift ? { drift: originalDrift } : {}), status: 'ready', createdAt: 0 }] : [];
   return { takes: [...original, ...takes], activeTakeId: activeTakeId || original[0]?.takeId || null, currentAudioUrl: payload.currentAudioUrl || '', audioSeed: payload.audioSeed ?? null, line: payload.line || null };
 }
 
@@ -94,24 +108,45 @@ export function createChainApi({ fetchImpl = (...args) => globalThis.fetch(...ar
     // → VoiceReference { referenceId, audioHash, source: design|upload, version, breezeVoiceId, audioUrl, transcript, unchanged }
     // 0026 起锁定结果总带 warnings[]（REFERENCE_SHORT = 上传 5–10 秒）；老服务端没有就补 []。
     lockDesignedReference: async (roleId, { projectId, takeId }) => normalizeReference(await request(`${role(projectId, roleId)}/voice-reference`, { method: 'POST', body: json({ takeId }) })),
+    lockLibraryReference: async (roleId, { projectId, libraryVoiceId }) => normalizeReference(await request(`${role(projectId, roleId)}/voice-reference`, { method: 'POST', body: json({ libraryVoiceId }) })),
     uploadReference: async (roleId, { projectId, file, transcript, description = '' }) => {
       const form = new FormData();
       form.append('file', file); form.append('transcript', transcript);
       if (description) form.append('description', description);
       return normalizeReference(await request(`${role(projectId, roleId)}/voice-reference`, { method: 'POST', body: form }));
     },
+    transcribeReference: async (roleId, { projectId, file, language = '' }) => {
+      const form = new FormData();
+      form.append('file', file);
+      if (language) form.append('language', language);
+      return request(`${role(projectId, roleId)}/voice-reference/transcribe`, { method: 'POST', body: form });
+    },
+    unlockReference: (roleId, { projectId }) => request(`${role(projectId, roleId)}/voice-reference`, { method: 'DELETE' }),
+    referenceHistory: (roleId, { projectId }) => request(`${role(projectId, roleId)}/voice-reference/history`),
+    relockReference: async (roleId, { projectId, referenceId }) => normalizeReference(await request(`${role(projectId, roleId)}/voice-reference/relock`, { method: 'POST', body: json({ referenceId }) })),
     // → { affectedLineCount, lineIds }
     voiceImpact: (roleId, { projectId }) => request(`${role(projectId, roleId)}/voice-reference/impact`),
     voiceReadiness: (projectId) => request(`/api/projects/${enc(projectId)}/voice-readiness`),
+    mergeCharacters: (projectId, { sourceRoleId, targetRoleId, keepVoice = 'target' }) =>
+      request(`/api/projects/${enc(projectId)}/characters/merge`, { method: 'POST', body: json({ sourceRoleId, targetRoleId, keepVoice }) }),
+    checkVoiceDrift: (projectId, { sceneId } = {}) =>
+      request(`/api/projects/${enc(projectId)}/voice-drift/check`, { method: 'POST', body: json(sceneId ? { sceneId } : {}) }),
     // 「换一条」：只有 { projectId, seed? }；文本 / 情绪改动要先随作品保存，服务端按当前台词生成。
     startLineTake: (lineId, { projectId, seed } = {}) => request(`${line(lineId)}/takes`, { method: 'POST', body: json({ projectId, ...(Number.isInteger(seed) ? { seed } : {}) }) }),
     lineTakes: async (lineId, { projectId } = {}) => normalizeLineTakes(await request(`${line(lineId)}/takes?projectId=${enc(projectId)}`)),
     acceptLineTake: async (lineId, takeId, { projectId } = {}) => normalizeLineTakes(await request(`${line(lineId)}/takes/${enc(takeId)}/accept`, { method: 'POST', body: json({ projectId }) })),
-    // 整集：时间轴（不渲染）和导出（渲染 mp3 + 测响度）。「重新混音」就是再导出一次。
-    timeline: (projectId) => request(`/api/projects/${enc(projectId)}/timeline`),
+    // 整集/分集：时间轴（不渲染）和导出（渲染 mp3 + 测响度）。「重新混音」就是再导出一次。
+    timeline: (projectId, { episodeId } = {}) => request(`/api/projects/${enc(projectId)}/timeline${episodeId ? `?episodeId=${enc(episodeId)}` : ''}`),
     // → ExportPrecheck { staleLineCount, staleLines[{ sceneId, lineId, staleReason }], missingAudioLineCount, ok }；只读。
-    exportPrecheck: (projectId, { sceneId } = {}) => request(`/api/projects/${enc(projectId)}/export-precheck${sceneId ? `?sceneId=${enc(sceneId)}` : ''}`),
-    exportEpisode: async (projectId) => { const task = await request(`/api/projects/${enc(projectId)}/export-episode`, { method: 'POST' }); return { ...task, jobId: task.jobId || task.id }; },
+    exportPrecheck: (projectId, { sceneId, episodeId } = {}) => {
+      const qs = sceneId ? `?sceneId=${enc(sceneId)}` : episodeId ? `?episodeId=${enc(episodeId)}` : '';
+      return request(`/api/projects/${enc(projectId)}/export-precheck${qs}`);
+    },
+    exportEpisode: async (projectId, { episodeId, sceneIds } = {}) => {
+      const body = episodeId || sceneIds?.length ? { body: json({ ...(episodeId ? { episodeId } : {}), ...(sceneIds?.length ? { sceneIds } : {}) }) } : {};
+      const task = await request(`/api/projects/${enc(projectId)}/export-episode`, { method: 'POST', ...body });
+      return { ...task, jobId: task.jobId || task.id };
+    },
   };
 
   // 轮询 GET /api/jobs/{id}（openapi 没有事件流）。返回 stop()。

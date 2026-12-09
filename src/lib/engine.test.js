@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { breezeEstimateText, breezeGenerationSeconds, breezePreset, engineOf, formatSecondsRange, lineCostText, needsCredential, normalizeBreezeStatus, normalizeBreezeBase, breezeBaseHint, showsBilling, showsDirectable, llmKeyRequired, breezeBaseOf } from './engine.js';
+import { asrKeyRequired, breezeEstimateText, breezeGenerationSeconds, breezePreset, engineMeta, engineOf, formatSecondsRange, isLocalEngine, isLoopbackUrl, lineCostText, needsCredential, normalizeBreezeStatus, normalizeBreezeBase, breezeBaseHint, showsBilling, showsDirectable, llmKeyRequired, breezeBaseOf } from './engine.js';
 
 test('engineOf：豆包 / 演示 / 自定义 / Breeze（原生预设或 custom 接本地服务）', () => {
   assert.equal(engineOf({ provider: 'volcengine-api-key' }), 'doubao');
@@ -92,4 +92,29 @@ test('Breeze 服务地址：去掉末尾 /tts 等路径并提示；健康检查�
   assert.equal(breezeBaseHint('http://127.0.0.1:4180'), '');
   assert.match(breezeBaseHint('127.0.0.1:4180'), /http:\/\/主机:端口/);
   assert.match(normalizeBreezeStatus({ reachable: true, voices: [{}, {}] }).detail, /已读到 2 个音色/);
+});
+
+test('路线 4 多引擎扩展：Fish Audio / CosyVoice / IndexTTS / OpenAI TTS 识别、凭证与计费文案', () => {
+  assert.equal(engineOf({ provider: 'fish-audio' }), 'fish-audio');
+  assert.equal(engineOf({ provider: 'cosyvoice' }), 'cosyvoice');
+  assert.equal(engineOf({ provider: 'indextts' }), 'indextts');
+  assert.equal(engineOf({ provider: 'openai-tts' }), 'openai-tts');
+  assert.equal(isLocalEngine({ provider: 'cosyvoice' }), true);
+  assert.equal(isLocalEngine({ provider: 'indextts' }), true);
+  assert.equal(isLocalEngine({ provider: 'fish-audio' }), false);
+  assert.equal(showsBilling({ provider: 'cosyvoice' }), false);
+  assert.equal(showsBilling({ provider: 'indextts' }), false);
+  assert.equal(showsBilling({ provider: 'fish-audio' }), true);
+  assert.equal(needsCredential({ provider: 'cosyvoice' }), false);
+  assert.equal(needsCredential({ provider: 'indextts' }), false);
+  assert.equal(needsCredential({ provider: 'fish-audio', endpoint: 'https://api.fish.audio/v1/tts' }), true);
+  assert.equal(needsCredential({ provider: 'fish-audio', endpoint: 'http://127.0.0.1:8080/v1/tts' }), false);
+  assert.equal(needsCredential({ provider: 'openai-tts', endpoint: 'http://localhost:8880/v1/audio/speech' }), false);
+  assert.equal(isLoopbackUrl('http://127.0.0.1:8080/v1/tts'), true);
+  assert.equal(asrKeyRequired('https://api.siliconflow.cn/v1/audio/transcriptions'), true);
+  assert.equal(asrKeyRequired('http://127.0.0.1:8000/v1/audio/transcriptions'), false);
+  assert.match(engineMeta('fish-audio').voiceIdLabel, /reference_id/);
+  assert.match(engineMeta('cosyvoice').badge, /Apache-2\.0/);
+  assert.match(lineCostText({ text: '测试台词' }, { provider: 'cosyvoice' }).main, /不按字计费/);
+  assert.match(lineCostText({ text: '测试台词' }, { provider: 'fish-audio' }).note, /Fish Audio/);
 });

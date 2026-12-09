@@ -3,7 +3,7 @@ import { mkdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaultFadeInMs, defaultFadeOutMs, defaultGainDb, defaultLoop, distanceFilters, normalizeDistance, parseLegacyStartMs, resolveGapAfterMs, sfxCursorAdvanceMs } from '../shared/mix-defaults.mjs';
+import { defaultFadeInMs, defaultFadeOutMs, defaultGainDb, defaultLoop, distanceFilters, nextDialogueCursorMs, normalizeDistance, parseLegacyStartMs, resolveGapAfterMs, resolvePanRange, resolveSceneCrossfadeMs, sfxCursorAdvanceMs } from '../shared/mix-defaults.mjs';
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 // Overridable so tests can point the database and media tree at a scratch
@@ -26,6 +26,20 @@ export async function saveMedia(id, extension, buffer) {
 export async function saveUploadedAsset(id, extension, buffer) {
   const safeExtension = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac'].includes(extension.toLowerCase()) ? extension.toLowerCase() : 'bin';
   return saveMedia(`asset-${id}`, safeExtension, buffer);
+}
+
+export async function saveProjectCover(projectId, hash, extension, buffer) {
+  const normalized = String(extension || '').toLowerCase().replace(/^\./, '');
+  const safeExtension = ['png', 'jpg', 'jpeg', 'webp'].includes(normalized) ? (normalized === 'jpeg' ? 'jpg' : normalized) : 'png';
+  return saveMedia(`cover-${safeId(projectId)}-${safeId(hash)}`, safeExtension, buffer);
+}
+
+export function runFfmpeg(args) {
+  return run('ffmpeg', args);
+}
+
+export function resolveMediaFilePath(url) {
+  return mediaPath(url);
 }
 
 // ffmpeg/ffprobe failures: drop the version/build banner and keep the last few
@@ -139,7 +153,7 @@ export function probeFfmpeg() {
 
 // Project/scene ids come from project state, which the browser can write;
 // strip anything path-unsafe before using them in output filenames.
-const safeId = (value) => String(value || '').replace(/[^A-Za-z0-9_-]/g, '-') || 'item';
+export const safeId = (value) => String(value || '').replace(/[^A-Za-z0-9_-]/g, '-') || 'item';
 
 async function mapWithConcurrency(items, limit, worker) {
   const results = new Array(items.length);
@@ -292,17 +306,28 @@ export async function resolveSceneTimeline(scene) {
     const requestedDuration = mix.durationMs !== '' && mix.durationMs !== null && mix.durationMs !== undefined ? clamp(Number(mix.durationMs) / 1000, 0.05, 21_600, 0) : 0;
     const loop = !isDialogue && (mix.loop ?? defaultLoop(line.type));
     const duration = requestedDuration || trimmedSourceDuration;
-    const gapAfter = isDialogue ? clamp(optionalNumber(resolveGapAfterMs({ ...line, mix })) / 1000, 0, 10, 0.32) : 0;
+    const gapAfterMs = isDialogue ? resolveGapAfterMs({ ...line, mix }) : 0;
+    const { pan, panEnd, moving: panMoving } = resolvePanRange(mix);
     tracks.push({
       lineId: line.id, type: line.type, source, sourceDuration, trimmedSourceDuration, trimStart, trimEnd: trimEndSetting, start, duration, loop,
       distance: isDialogue ? normalizeDistance(line.distance) : null,
       gainDb: clamp(optionalNumber(mix.gainDb), -60, 12, defaultGainDb(line.type)),
       fadeIn: clamp(optionalNumber(mix.fadeInMs) / 1000, 0, 30, defaultFadeInMs(line.type) / 1000),
       fadeOut: clamp(optionalNumber(mix.fadeOutMs) / 1000, 0, 30, defaultFadeOutMs(line.type) / 1000),
-      pan: clamp(optionalNumber(mix.pan), -1, 1, 0),
+      pan,
+      panEnd,
+      panMoving,
     });
-    if (isDialogue) dialogueCursor = Math.max(dialogueCursor, start + duration + gapAfter);
-    else if (autoAnchorSfx) dialogueCursor = Math.max(dialogueCursor, start + sfxCursorAdvanceMs(duration * 1000) / 1000);
+    if (isDialogue) {
+      dialogueCursor = nextDialogueCursorMs({
+        startMs: start * 1000,
+        durationMs: duration * 1000,
+        gapAfterMs,
+        prevCursorMs: dialogueCursor * 1000,
+      }) / 1000;
+    } else if (autoAnchorSfx) {
+      dialogueCursor = Math.max(dialogueCursor, start + sfxCursorAdvanceMs(duration * 1000) / 1000);
+    }
   }
   if (!tracks.some((track) => track.type === 'dialogue')) throw new Error(`场景「${scene.title}」没有可用对白音频`);
   let totalDuration = Math.max(dialogueCursor, ...tracks.map((track) => track.start + track.duration));
@@ -340,9 +365,23 @@ export function buildRenderFilterGraph(resolved, { targetLufs = -16, normalize =
       const spatial = distanceFilters(track.distance);
       if (spatial.length) chain.push(...spatial);
     }
-    if (track.pan !== 0) chain.push(`stereotools=balance_out=${track.pan.toFixed(3)}`);
-    chain.push(`adelay=${Math.round(track.start * 1000)}:all=1`);
-    filters.push(`${chain.join(',')}${label}`);
+    const delayFilter = `adelay=${Math.round(track.start * 1000)}:all=1`;
+    if (track.panMoving && track.duration > 0.05) {
+      // 动态声像移动：按 512 采样帧（~10.6ms）实时扫掠左右声道平衡，保持居中 0 dB、零削波。
+      const p0 = track.pan.toFixed(3);
+      const dp = (track.panEnd - track.pan).toFixed(3);
+      const dur = Math.max(0.05, track.duration).toFixed(3);
+      const pExpr = `(${p0}+(${dp})*min(1,if(isnan(t),0,t)/${dur}))`;
+      chain.push('asetnsamples=n=512:p=0', 'asetpts=PTS-STARTPTS', 'channelsplit=channel_layout=stereo');
+      filters.push(`${chain.join(',')}[pl${index}][pr${index}]`);
+      filters.push(`[pl${index}]volume='max(0,min(1,1-${pExpr}))':eval=frame[plv${index}]`);
+      filters.push(`[pr${index}]volume='max(0,min(1,1+${pExpr}))':eval=frame[prv${index}]`);
+      filters.push(`[plv${index}][prv${index}]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR,${delayFilter}${label}`);
+    } else {
+      if (track.pan !== 0) chain.push(`stereotools=balance_out=${track.pan.toFixed(3)}`);
+      chain.push(delayFilter);
+      filters.push(`${chain.join(',')}${label}`);
+    }
     if (track.type === 'dialogue') dialogueLabels.push(label);
     else if (track.type === 'sfx') sfxLabels.push(label);
     else bedLabels.push(label);
@@ -400,7 +439,8 @@ export async function exportSceneTimeline({ projectId, scene, targetLufs = -16 }
   const output = path.join(EXPORT_DIR, `${safeId(projectId)}-${safeId(scene.id)}-${safeTitle}.mp3`);
   const rendered = await renderTimeline(scene, output, { targetLufs, normalize: true, tailPadMs: 350 });
   const loudness = await measureLoudness(output);
-  return { url: `/media/exports/${path.basename(output)}`, name: path.basename(output), durationMs: rendered.durationMs, trackCount: rendered.tracks.length, missingLineIds: rendered.missing, segments: timelineSegments(rendered, { sceneId: scene.id }), targetLufs, ...loudness };
+  const sizeBytes = await stat(output).then((info) => info.size).catch(() => 0);
+  return { url: `/media/exports/${path.basename(output)}`, name: path.basename(output), sizeBytes, durationMs: rendered.durationMs, trackCount: rendered.tracks.length, missingLineIds: rendered.missing, segments: timelineSegments(rendered, { sceneId: scene.id }), targetLufs, ...loudness };
 }
 
 export async function renderScenePreview({ projectId, scene }) {
@@ -435,31 +475,143 @@ export function assertDialogueFilesPresent(scenes) {
   throw error;
 }
 
-export async function exportProjectTimeline({ project, targetLufs = -16, onProgress, shouldCancel }) {
+function selectScopedScenes(project, { episodeId = '', sceneId = '', sceneIds = null } = {}) {
+  const allScenes = project?.state?.scenes || [];
+  if (sceneId) {
+    const scene = allScenes.find((item) => item.id === sceneId);
+    if (!scene) {
+      const error = new Error('场景不存在');
+      error.status = 404;
+      error.code = 'SCENE_NOT_FOUND';
+      throw error;
+    }
+    return { scenes: [scene], episode: null, scene, scope: 'scene' };
+  }
+  if (episodeId) {
+    const episode = (project?.state?.episodes || []).find((item) => item.id === episodeId);
+    if (!episode) {
+      const error = new Error('分集不存在');
+      error.status = 404;
+      error.code = 'EPISODE_NOT_FOUND';
+      throw error;
+    }
+    const byId = new Map(allScenes.map((scene) => [scene.id, scene]));
+    const scoped = (episode.sceneIds || []).map((id) => byId.get(id)).filter(Boolean);
+    return { scenes: scoped, episode, scene: null, scope: 'episode' };
+  }
+  if (Array.isArray(sceneIds) && sceneIds.length) {
+    const byId = new Map(allScenes.map((scene) => [scene.id, scene]));
+    const scoped = sceneIds.map((id) => byId.get(id)).filter(Boolean);
+    return { scenes: scoped, episode: null, scene: null, scope: 'subset' };
+  }
+  return { scenes: allScenes, episode: null, scene: null, scope: 'full' };
+}
+
+export function buildExportBaseName(project, { episode = null, scene = null, scope = 'full' } = {}) {
+  const safeName = String(project?.name || '未命名作品').replace(/[\\/:*?"<>|]/g, '-');
+  if (scene) {
+    const safeTitle = String(scene.title || '未命名场景').replace(/[\\/:*?"<>|]/g, '-').slice(0, 60);
+    return `${safeId(project.id)}-${safeId(scene.id)}-${safeTitle}`;
+  }
+  if (episode) {
+    const safeEpTitle = String(episode.title || `第${episode.number || 1}集`).replace(/[\\/:*?"<>|]/g, '-').slice(0, 60);
+    return `${safeId(project.id)}-ep-${safeId(episode.id)}-${safeName}-${safeEpTitle}`;
+  }
+  if (scope === 'subset') return `${safeId(project.id)}-subset-${safeName}`;
+  return `${safeId(project.id)}-${safeName}-整集`;
+}
+
+/**
+ * 渲染整集 / 分集 / 单场的混音母带（支持输出 MP3 或无损 PCM WAV 供 M4B/MP4 零二次损压缩封装）。
+ * 使用与 exportProjectTimeline 完全一致的空间声像、抢白叠音、场景交叉淡化与 EBU R128 响度规范化。
+ */
+export async function renderScopedMasterAudio({
+  project,
+  targetLufs = -16,
+  episodeId = '',
+  sceneId = '',
+  sceneIds = null,
+  crossfadeMs = null,
+  outputPath = '',
+  codecArgs = ['-codec:a', 'libmp3lame', '-b:a', '192k'],
+  onProgress,
+  shouldCancel,
+}) {
   await ensureRuntime();
+  const { scenes: scopedScenes, episode, scene: singleScene, scope } = selectScopedScenes(project, { episodeId, sceneId, sceneIds });
   const renderedScenes = [];
-  const eligible = (project.state.scenes || []).filter((scene) => scene.lines?.some((line) => line.type === 'dialogue' && line.audioUrl));
-  if (!eligible.length) throw new Error('整部作品没有可导出的对白音频');
+  const eligible = scopedScenes.filter((scene) => scene.lines?.some((line) => line.type === 'dialogue' && line.audioUrl));
+  if (!eligible.length) {
+    const label = singleScene ? `场景「${singleScene.title || '当前场景'}」` : episode ? `分集「${episode.title}」` : '整部作品';
+    throw Object.assign(new Error(`${label}还没有可导出的对白音频`), { status: 400, code: 'EXPORT_NO_AUDIO' });
+  }
   assertDialogueFilesPresent(eligible);
-  const manifest = path.join(EXPORT_DIR, `${safeId(project.id)}-episode-concat.txt`);
+  const projectCrossfadeMs = crossfadeMs !== null && crossfadeMs !== undefined
+    ? Number(crossfadeMs)
+    : Number(project?.state?.mixSettings?.sceneCrossfadeMs || 0);
+  const runNonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const runTag = singleScene ? `scene-${safeId(singleScene.id)}-${runNonce}` : episode ? `ep-${safeId(episode.id)}-${runNonce}` : `episode-${runNonce}`;
+  const manifest = path.join(EXPORT_DIR, `${safeId(project.id)}-${runTag}-concat.txt`);
   try {
     for (let index = 0; index < eligible.length; index += 1) {
-      if (shouldCancel?.()) { const error = new Error('整集导出已取消'); error.code = 'TASK_CANCELLED'; throw error; }
+      if (shouldCancel?.()) {
+        const error = new Error(episode ? `分集「${episode.title}」导出已取消` : '导出已取消');
+        error.code = 'TASK_CANCELLED';
+        throw error;
+      }
       const scene = eligible[index];
-      onProgress?.({ current: index + 1, total: eligible.length, progress: 8 + Math.round(index / eligible.length * 72), message: `正在混音场景 ${index + 1} / ${eligible.length}` });
-      const output = path.join(EXPORT_DIR, `${safeId(project.id)}-${safeId(scene.id)}-episode.wav`);
-      const rendered = await renderTimeline(scene, output, { normalize: false, tailPadMs: EPISODE_TAIL_PAD_MS });
-      renderedScenes.push({ scene, output, rendered });
+      onProgress?.({ current: index + 1, total: eligible.length, progress: 8 + Math.round(index / eligible.length * 52), message: `正在混音场景 ${index + 1} / ${eligible.length}` });
+      const sceneWav = path.join(EXPORT_DIR, `${safeId(project.id)}-${runTag}-${safeId(scene.id)}.wav`);
+      const rendered = await renderTimeline(scene, sceneWav, { normalize: false, tailPadMs: singleScene ? 350 : EPISODE_TAIL_PAD_MS });
+      renderedScenes.push({ scene, output: sceneWav, rendered });
     }
-    await writeFile(manifest, renderedScenes.map(({ output }) => `file '${output.replaceAll("'", "'\\''")}'`).join('\n'));
-    onProgress?.({ current: eligible.length, total: eligible.length, progress: 88, message: '正在统一整集响度与峰值' });
-    const safeName = String(project.name || '未命名作品').replace(/[\\/:*?"<>|]/g, '-');
-    const output = path.join(EXPORT_DIR, `${safeId(project.id)}-${safeName}-整集.mp3`);
-    await run('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', manifest, '-af', `loudnorm=I=${targetLufs}:TP=-1:LRA=11,alimiter=limit=0.95`, '-ar', '48000', '-ac', '2', '-codec:a', 'libmp3lame', '-b:a', '192k', output]);
-    const durationMs = renderedScenes.reduce((sum, item) => sum + item.rendered.durationMs, 0);
-    const { scenes, segments } = episodeLayout(renderedScenes.map(({ scene, rendered }) => ({ scene, rendered })));
-    const loudness = await measureLoudness(output);
-    return { url: `/media/exports/${path.basename(output)}`, name: path.basename(output), durationMs, sceneCount: renderedScenes.length, trackCount: renderedScenes.reduce((sum, item) => sum + item.rendered.tracks.length, 0), scenes, segments, missingLineIds: renderedScenes.flatMap((item) => item.rendered.missing), targetLufs, ...loudness };
+    const { scenes, segments, durationMs, transitions } = episodeLayout(renderedScenes.map(({ scene, rendered }) => ({ scene, rendered })), { projectCrossfadeMs });
+    const hasCrossfade = renderedScenes.length > 1 && transitions.some((ms) => ms > 0);
+    onProgress?.({ current: eligible.length, total: eligible.length, progress: 68, message: episode ? `正在统一「${episode.title}」响度与峰值` : '正在统一响度与峰值' });
+    const baseName = buildExportBaseName(project, { episode, scene: singleScene, scope });
+    const targetOutput = outputPath || path.join(EXPORT_DIR, `${baseName}.mp3`);
+    const masterAf = `loudnorm=I=${targetLufs}:TP=-1:LRA=11,alimiter=limit=0.95`;
+    if (hasCrossfade) {
+      // 场景转场交叉淡化：对有 crossfade 的相邻场景用等功率正弦 acrossfade，0ms 边界用 concat 无缝拼接。
+      const inputs = renderedScenes.flatMap(({ output: wav }) => ['-i', wav]);
+      const filters = [];
+      let prevLabel = '[0:a]';
+      for (let i = 1; i < renderedScenes.length; i += 1) {
+        const nextLabel = `[cf${i}]`;
+        const fadeMs = transitions[i] || 0;
+        if (fadeMs > 0) {
+          filters.push(`${prevLabel}[${i}:a]acrossfade=d=${(fadeMs / 1000).toFixed(3)}:c1=qsin:c2=qsin${nextLabel}`);
+        } else {
+          filters.push(`${prevLabel}[${i}:a]concat=n=2:v=0:a=1${nextLabel}`);
+        }
+        prevLabel = nextLabel;
+      }
+      filters.push(`${prevLabel}${masterAf}[out]`);
+      await run('ffmpeg', ['-y', ...inputs, '-filter_complex', filters.join(';'), '-map', '[out]', '-ar', '48000', '-ac', '2', ...codecArgs, targetOutput]);
+    } else {
+      await writeFile(manifest, renderedScenes.map(({ output: wav }) => `file '${wav.replaceAll("'", "'\\''")}'`).join('\n'));
+      await run('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', manifest, '-af', masterAf, '-ar', '48000', '-ac', '2', ...codecArgs, targetOutput]);
+    }
+    const loudness = await measureLoudness(targetOutput);
+    const sizeBytes = await stat(targetOutput).then((info) => info.size).catch(() => 0);
+    return {
+      outputPath: targetOutput,
+      baseName,
+      url: `/media/exports/${path.basename(targetOutput)}`,
+      name: path.basename(targetOutput),
+      sizeBytes,
+      scope,
+      ...(episode ? { episodeId: episode.id, episodeTitle: episode.title, episodeNumber: episode.number } : {}),
+      ...(singleScene ? { sceneId: singleScene.id, sceneTitle: singleScene.title || '' } : {}),
+      durationMs,
+      sceneCount: renderedScenes.length,
+      trackCount: renderedScenes.reduce((sum, item) => sum + item.rendered.tracks.length, 0),
+      scenes,
+      segments,
+      missingLineIds: renderedScenes.flatMap((item) => item.rendered.missing),
+      targetLufs,
+      ...loudness,
+    };
   } finally {
     // Per-scene intermediate WAVs and the concat manifest are only inputs to
     // the final encode; never leave them behind.
@@ -468,21 +620,52 @@ export async function exportProjectTimeline({ project, targetLufs = -16, onProgr
   }
 }
 
+export async function exportProjectTimeline({ project, targetLufs = -16, episodeId = '', sceneIds = null, crossfadeMs = null, onProgress, shouldCancel }) {
+  const result = await renderScopedMasterAudio({
+    project,
+    targetLufs,
+    episodeId,
+    sceneIds,
+    crossfadeMs,
+    codecArgs: ['-codec:a', 'libmp3lame', '-b:a', '192k'],
+    onProgress: onProgress
+      ? ({ current, total, progress, message }) => onProgress({ current, total, progress: Math.min(95, Math.round(progress * 1.3)), message })
+      : undefined,
+    shouldCancel,
+  });
+  const { outputPath: _o, baseName: _b, ...publicResult } = result;
+  return publicResult;
+}
+
 const EPISODE_TAIL_PAD_MS = 900;
 
-// Scenes are concatenated back to back; each rendered scene already carries
-// its tail pad in durationMs, so scene N starts at the sum of 0..N-1.
-function episodeLayout(items) {
+// Scenes are concatenated back to back (or overlapped by crossfadeMs when
+// configured); each rendered scene already carries its tail pad in durationMs.
+function episodeLayout(items, { projectCrossfadeMs = 0 } = {}) {
   let cursor = 0;
   const scenes = [];
   const segments = [];
-  for (const { scene, rendered } of items) {
-    const sceneSegments = timelineSegments(rendered, { sceneId: scene.id, offsetMs: cursor });
-    scenes.push({ sceneId: scene.id, title: scene.title || '', startMs: cursor, endMs: cursor + rendered.durationMs, durationMs: rendered.durationMs });
+  const transitions = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const { scene, rendered } = items[i];
+    const fadeMs = i > 0
+      ? resolveSceneCrossfadeMs({
+        prevScene: items[i - 1].scene,
+        nextScene: scene,
+        projectCrossfadeMs,
+        prevDurationMs: items[i - 1].rendered.durationMs,
+        nextDurationMs: rendered.durationMs,
+      })
+      : 0;
+    transitions.push(fadeMs);
+    const startMs = Math.max(0, cursor - fadeMs);
+    const endMs = startMs + rendered.durationMs;
+    const sceneSegments = timelineSegments(rendered, { sceneId: scene.id, offsetMs: startMs });
+    scenes.push({ sceneId: scene.id, title: scene.title || '', startMs, endMs, durationMs: rendered.durationMs, ...(fadeMs > 0 ? { crossfadeInMs: fadeMs } : {}) });
     segments.push(...sceneSegments);
-    cursor += rendered.durationMs;
+    cursor = endMs;
   }
-  return { scenes, segments, durationMs: cursor };
+  return { scenes, segments, durationMs: cursor, transitions };
 }
 
 /**
@@ -491,20 +674,33 @@ function episodeLayout(items) {
  * as the export skips them; a scene whose timeline can't be resolved is
  * reported in skippedScenes with the reason.
  */
-export async function resolveProjectTimeline(project) {
+export async function resolveProjectTimeline(project, options = {}) {
+  const { scenes: scopedScenes, episode, scene: singleScene } = selectScopedScenes(project, options);
+  const projectCrossfadeMs = options.crossfadeMs !== undefined && options.crossfadeMs !== null
+    ? Number(options.crossfadeMs)
+    : Number(project?.state?.mixSettings?.sceneCrossfadeMs || 0);
+  const tailPadMs = singleScene ? 350 : EPISODE_TAIL_PAD_MS;
   const items = [];
   const missingLineIds = [];
   const skippedScenes = [];
-  for (const scene of project.state?.scenes || []) {
+  for (const scene of scopedScenes) {
     if (!scene.lines?.some((line) => line.type === 'dialogue' && line.audioUrl)) { skippedScenes.push({ sceneId: scene.id, reason: 'NO_DIALOGUE_AUDIO' }); continue; }
     try {
       const resolved = await resolveSceneTimeline(scene);
-      items.push({ scene, rendered: { ...resolved, durationMs: Math.round(resolved.totalDuration * 1000 + EPISODE_TAIL_PAD_MS) } });
+      items.push({ scene, rendered: { ...resolved, durationMs: Math.round(resolved.totalDuration * 1000 + tailPadMs) } });
       missingLineIds.push(...resolved.missing);
     } catch (error) { skippedScenes.push({ sceneId: scene.id, reason: 'TIMELINE_INVALID', message: error.message }); }
   }
-  const layout = episodeLayout(items);
-  return { ...layout, missingLineIds, skippedScenes };
+  const { scenes, segments, durationMs } = episodeLayout(items, { projectCrossfadeMs });
+  return {
+    scenes,
+    segments,
+    durationMs,
+    missingLineIds,
+    skippedScenes,
+    ...(episode ? { episodeId: episode.id, episodeTitle: episode.title } : {}),
+    ...(singleScene ? { sceneId: singleScene.id, sceneTitle: singleScene.title || '' } : {}),
+  };
 }
 
 export const runtimePaths = { MEDIA_DIR, EXPORT_DIR };

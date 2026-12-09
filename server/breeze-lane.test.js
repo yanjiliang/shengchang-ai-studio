@@ -85,7 +85,16 @@ describe('createLane', () => {
 
 describe('引擎并发配置', () => {
   test('默认 Breeze 1，非法值回落默认', () => {
-    assert.deepEqual(normalizeEngineConcurrency(), { breeze: 1, 'volcengine-api-key': 2, custom: 2, demo: 4 });
+    assert.deepEqual(normalizeEngineConcurrency(), {
+      breeze: 1,
+      'volcengine-api-key': 2,
+      'fish-audio': 2,
+      cosyvoice: 1,
+      indextts: 1,
+      'openai-tts': 2,
+      custom: 2,
+      demo: 4,
+    });
     assert.equal(normalizeEngineConcurrency({ breeze: 0, custom: 3, demo: 99 }).breeze, 1);
     assert.equal(normalizeEngineConcurrency({ custom: 3 }).custom, 3);
     assert.equal(normalizeEngineConcurrency({ demo: 99 }).demo, 4);

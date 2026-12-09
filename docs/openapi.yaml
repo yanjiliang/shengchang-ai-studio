@@ -66,7 +66,7 @@ paths:
       operationId: putConfig
       tags: [engine]
       summary: 保存配置，回脱敏后的 PublicConfig
-      description: '语音（TTS）设置按引擎分槽保存（demo、volcengine-api-key、breeze、custom），切引擎不会清空别的引擎的地址和 Key。平铺字段 endpoint、accessKey、resourceId、model、audioFormat、sampleRate、responseMode、customHeaders、customBodyTemplate 写进目标引擎那一槽——请求里带了 provider 且与当前不同时就是新引擎；这种切引擎的请求只写真正改过的字段（等于设置页预设、或与上一个引擎回传值相同的字段不覆盖目标槽已保存的值）。accessKey 留空时，只有本槽规范化后的地址没变才沿用已保存的 Key，换了地址就清空本槽 Key 和请求头里的旧密钥（豆包的空地址等同官方默认地址）。请求体里的 ttsProviders 是只读摘要，会被忽略。文本模型（llm*）和音效（sfx*）字段结构不变，规则同前。'
+      description: '语音（TTS）设置按引擎分槽保存（demo、volcengine-api-key、breeze、fish-audio、cosyvoice、indextts、openai-tts、custom），切引擎不会清空别的引擎的地址和 Key。平铺字段 endpoint、accessKey、resourceId、model、audioFormat、sampleRate、responseMode、customHeaders、customBodyTemplate 写进目标引擎那一槽——请求里带了 provider 且与当前不同时就是新引擎；这种切引擎的请求只写真正改过的字段（等于设置页预设、或与上一个引擎回传值相同的字段不覆盖目标槽已保存的值）。accessKey 留空时，只有本槽规范化后的地址没变才沿用已保存的 Key，换了地址就清空本槽 Key 和请求头里的旧密钥（内置引擎的空地址等同其默认地址）。请求体里的 ttsProviders 是只读摘要，会被忽略。文本模型（llm*）、音效（sfx*）和自动转写（asr*）字段独立保存，密钥按对应地址变化自动隔离。'
       requestBody:
         content:
           application/json:
@@ -103,6 +103,34 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/TestLlmResult' }
+  /api/config/test-tts:
+    post:
+      operationId: postConfigTestTts
+      tags: [engine]
+      summary: 设置页「测试语音连接」，探测当前语音引擎连通性并生成试听片段
+      description: '支持 demo、breeze、volcengine-api-key、fish-audio、cosyvoice、indextts、openai-tts、custom。密钥留空时沿用本槽已保存 Key（换地址自动隔离）。本地校验失败回 400 TTS_CONFIG_INVALID；上游检测结果一律回 200，成功时附带可内联播放的 previewUrl。'
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '200':
+          description: 测试已完成（连通与否看 ok / code）
+        '400': { $ref: '#/components/responses/Error' }
+  /api/config/test-asr:
+    post:
+      operationId: postConfigTestAsr
+      tags: [engine]
+      summary: 设置页「测试转写服务」，探测本地 MLX-Whisper / CLI 或 OpenAI 兼容 ASR 服务
+      description: '支持 auto、breeze、local-cli、openai-whisper。本地校验失败回 400 ASR_CONFIG_INVALID；连通检测结果统一回 200（ok / code / engine / model / message）。'
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '200':
+          description: 测试已完成（连通与否看 ok / code）
+        '400': { $ref: '#/components/responses/Error' }
   /api/engines/breeze/health:
     get:
       operationId: getEnginesBreezeHealth
@@ -196,6 +224,64 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '415': { $ref: '#/components/responses/Error' }
         '502': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: deleteProjectsRolesVoiceReference
+      tags: [voices]
+      summary: 解除角色参考音锁定（当前版本归档进历史，磁盘文件保留）
+      parameters: [ { $ref: '#/components/parameters/projectId' }, { $ref: '#/components/parameters/roleId' } ]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unlocked: { type: boolean }
+                  previous: { $ref: '#/components/schemas/VoiceReference' }
+                  history: { type: array, items: { $ref: '#/components/schemas/VoiceReference' } }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/roles/{roleId}/voice-reference/history:
+    get:
+      operationId: getProjectsRolesVoiceReferenceHistory
+      tags: [voices]
+      summary: 查询角色参考音的历史版本列表（最多 10 版）
+      parameters: [ { $ref: '#/components/parameters/projectId' }, { $ref: '#/components/parameters/roleId' } ]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  current: { oneOf: [ { $ref: '#/components/schemas/VoiceReference' }, { type: 'null' } ] }
+                  history: { type: array, items: { $ref: '#/components/schemas/VoiceReference' } }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/roles/{roleId}/voice-reference/relock:
+    post:
+      operationId: postProjectsRolesVoiceReferenceRelock
+      tags: [voices]
+      summary: 换回历史参考音版本（重新注册到 Breeze 并设为当前参考音）
+      parameters: [ { $ref: '#/components/parameters/projectId' }, { $ref: '#/components/parameters/roleId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [referenceId]
+              properties:
+                referenceId: { type: string }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VoiceReference' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/roles/{roleId}/voice-reference/impact:
     get:
       operationId: getProjectsRolesVoiceReferenceImpact
@@ -216,10 +302,44 @@ paths:
     post:
       operationId: postProjectsRolesVoiceReferenceTranscribe
       tags: [voices]
-      summary: 自动转写（未实现，固定 501 ASR_NOT_IMPLEMENTED）
+      summary: 参考音自动转写（ASR）——自动识别上传录音里的逐字原话
+      description: '接收 multipart/form-data（file + 可选 language），经 FFmpeg 转为 16kHz 单声道 WAV 后调用本地 Breeze MLX-Whisper、本机 whisper CLI 或配置的 OpenAI 兼容转写接口，返回规范化后的逐字原话（上限 500 字）与时长提示。'
       parameters: [ { $ref: '#/components/parameters/projectId' }, { $ref: '#/components/parameters/roleId' } ]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary, description: 'audio/*，≤ 20MB，时长 ≤ 60 秒' }
+                language: { type: string, description: '可选语言代码（默认取全局 asrLanguage，如 zh / en / auto）' }
       responses:
-        '501': { $ref: '#/components/responses/Error' }
+        '200':
+          description: 转写成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transcript, language, durationMs, engine, model, latencyMs, truncated, warnings]
+                properties:
+                  transcript: { type: string }
+                  language: { type: string }
+                  durationMs: { type: integer }
+                  engine: { type: string }
+                  model: { type: string }
+                  latencyMs: { type: integer }
+                  truncated: { type: boolean }
+                  warnings: { type: array, items: { type: object, additionalProperties: true } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/voice-readiness:
     get:
       operationId: getProjectsVoiceReadiness
@@ -234,6 +354,204 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/VoiceReadiness' }
         '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/characters/merge:
+    post:
+      operationId: postProjectsCharactersMerge
+      tags: [voices]
+      summary: 合并重复角色（将源角色台词原子迁入目标角色）
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sourceRoleId, targetRoleId]
+              properties:
+                sourceRoleId: { type: string }
+                targetRoleId: { type: string }
+                keepVoice: { type: string, enum: [target, source], default: target }
+      responses:
+        '200':
+          description: OK
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/voice-drift/check:
+    post:
+      operationId: postProjectsVoiceDriftCheck
+      tags: [production]
+      summary: 对项目已生成对白执行声纹偏离复检并写回每句 voiceDrift
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sceneId: { type: string }
+      responses:
+        '200':
+          description: OK
+        '404': { $ref: '#/components/responses/Error' }
+  /api/voice-library:
+    get:
+      operationId: getVoiceLibrary
+      tags: [voices]
+      summary: 列出跨作品个人声优库条目
+      responses:
+        '200':
+          description: OK
+    post:
+      operationId: postVoiceLibrary
+      tags: [voices]
+      summary: 保存角色参考音到个人声优库（支持 JSON 角色引用或 multipart 上传）
+      responses:
+        '201':
+          description: Created
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/voice-library/{voiceId}:
+    patch:
+      operationId: patchVoiceLibrary
+      tags: [voices]
+      summary: 更新个人声优库条目的名称、标签、性别年龄或默认旁白标记
+      parameters:
+        - { name: voiceId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: deleteVoiceLibrary
+      tags: [voices]
+      summary: 从个人声优库移除条目（仅在所有作品均不再引用时删除磁盘音频）
+      parameters:
+        - { name: voiceId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+        '404': { $ref: '#/components/responses/Error' }
+  /api/config/test-sfx:
+    post:
+      operationId: postConfigTestSfx
+      tags: [config]
+      summary: 测试自定义音效生成服务（text-to-SFX）连通性并返回试听音频
+      responses:
+        '200': { description: OK（含 ok、latencyMs、code、message 及可选 previewUrl） }
+        '400': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/restore:
+    post:
+      operationId: postProjectsRestore
+      tags: [production]
+      summary: 恢复已归档作品
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/exports:
+    get:
+      operationId: getProjectsExports
+      tags: [export]
+      summary: 列出该作品的全部成片导出历史（整集、分集、单场）
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/exports/{exportId}:
+    delete:
+      operationId: deleteProjectsExport
+      tags: [export]
+      summary: 删除单条成片记录及磁盘 MP3 与来源清单文件
+      parameters:
+        - { $ref: '#/components/parameters/projectId' }
+        - { name: exportId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/exports:
+    get:
+      operationId: getAllExports
+      tags: [export]
+      summary: 列出本地全部作品的成片导出历史
+      responses:
+        '200': { description: OK }
+  /api/storage/summary:
+    get:
+      operationId: getStorageSummary
+      tags: [production]
+      summary: 统计媒体、参考音、缓存、成片与数据库磁盘占用
+      responses:
+        '200': { description: OK }
+  /api/storage/cleanup:
+    post:
+      operationId: postStorageCleanup
+      tags: [production]
+      summary: 安全清理未引用缓存、孤立媒体与预混临时文件（保护在用与归档作品和声优库）
+      responses:
+        '200': { description: OK }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/episodes:
+    put:
+      operationId: putProjectsEpisodes
+      tags: [production]
+      summary: 保存作品的分集编排列表
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: OK }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/episodes/auto-group:
+    post:
+      operationId: postProjectsEpisodesAutoGroup
+      tags: [production]
+      summary: 按章节、场数或字数自动将场景编组为分集
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: OK }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/scenes/{sceneId}/reanalyze:
+    post:
+      operationId: postProjectsScenesReanalyze
+      tags: [production]
+      summary: 原地重拆指定场景并保留全部角色已锁定音色与其他场景音频
+      parameters:
+        - { $ref: '#/components/parameters/projectId' }
+        - { name: sceneId, in: path, required: true, schema: { type: string } }
+      responses:
+        '202': { description: 已入队 }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/book-imports/{bookId}/chapters/{index}:
+    get:
+      operationId: getBookImportChapter
+      tags: [production]
+      summary: 读取已保存书籍的指定章节正文与导入状态
+      parameters:
+        - { name: bookId, in: path, required: true, schema: { type: string } }
+        - { name: index, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/book-imports/{bookId}/chapters/{index}/reanalyze:
+    post:
+      operationId: postBookImportChapterReanalyze
+      tags: [production]
+      summary: 原地重拆已导入章节并保留所有角色已锁定参考音色
+      parameters:
+        - { name: bookId, in: path, required: true, schema: { type: string } }
+        - { name: index, in: path, required: true, schema: { type: integer } }
+      responses:
+        '202': { description: 已入队 }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/export-precheck:
     get:
       operationId: getProjectsExportPrecheck
@@ -246,6 +564,7 @@ paths:
       parameters:
         - { $ref: '#/components/parameters/projectId' }
         - { name: sceneId, in: query, required: false, schema: { type: string } }
+        - { name: episodeId, in: query, required: false, schema: { type: string } }
       responses:
         '200':
           description: OK
@@ -454,11 +773,73 @@ paths:
     post:
       operationId: postProjectsExportEpisode
       tags: [export]
-      summary: 导出整集（异步任务；完成后 task.result 为 ExportResult + scenes / sceneCount / attributionUrl）
+      summary: 导出整集或指定分集（异步任务；完成后 task.result 为 ExportResult + scenes / sceneCount / attributionUrl / srtUrl / lrcUrl）
       description: 有对白的音频文件丢失时任务失败，code 为 AUDIO_FILE_MISSING，details.missingFileLines 列出这些句子；不会少一句悄悄导出。
       parameters: [ { $ref: '#/components/parameters/projectId' } ]
       responses:
         '202': { description: '已入队，返回任务' }
+  /api/projects/{projectId}/subtitles:
+    get:
+      operationId: getProjectsSubtitles
+      tags: [export]
+      summary: 即时导出或预览同步字幕（.srt / .lrc / .vtt）
+      description: '不触发混音渲染，直接按当前时间轴与对白文本生成同步字幕。支持 episodeId / sceneId 范围筛选、includeSpeaker 说话人前缀开关，以及 preview=1 返回 JSON 预览与章节时间戳。'
+      parameters:
+        - { $ref: '#/components/parameters/projectId' }
+        - { name: format, in: query, schema: { type: string, enum: [srt, lrc, vtt], default: srt } }
+        - { name: episodeId, in: query, schema: { type: string } }
+        - { name: sceneId, in: query, schema: { type: string } }
+        - { name: includeSpeaker, in: query, schema: { type: string, enum: ['0', '1'], default: '1' } }
+        - { name: preview, in: query, schema: { type: string, enum: ['0', '1'], default: '0' } }
+      responses:
+        '200': { description: '返回附件字幕文件或预览 JSON' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/cover:
+    post:
+      operationId: postProjectsCover
+      tags: [export]
+      summary: 上传自定义作品封面（PNG / JPEG / WebP，≤ 10MB）
+      description: '用于 M4B 有声书内置封面与 MP4 视频成片封面。上传后保存在本地媒体目录并受磁盘清理保护。'
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: '返回 cover 信息与更新后的项目' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: deleteProjectsCover
+      tags: [export]
+      summary: 移除自定义作品封面（恢复自动生成的主题封面）
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '200': { description: 'OK' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/export-m4b:
+    post:
+      operationId: postProjectsExportM4b
+      tags: [export]
+      summary: 导出带场景章节标记与内置封面的 M4B 有声书（异步任务）
+      description: '按整集 / 分集 / 单场渲染无损母带并封装为 AAC 192k M4B（ipod 容器），嵌入按场景划分的章节（FFMETADATA1）与封面图（attached_pic），并随片写出 .srt / .lrc / 来源清单。'
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '202': { description: '已入队，返回 export-m4b 任务' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/projects/{projectId}/export-video:
+    post:
+      operationId: postProjectsExportVideo
+      tags: [export]
+      summary: 导出带封面 + 动态音频波形 + 同步字幕的 MP4 视频成片（异步任务）
+      description: '支持 landscape（1280×720 16:9）、portrait（720×1280 9:16）、square（1080×1080 1:1）三种画幅，自动合成封面海报、音频实时波形、硬烧录中文字幕与 mov_text 软字幕轨（H.264 + AAC），适合直发 B站 / 抖音 / 小红书。'
+      parameters: [ { $ref: '#/components/parameters/projectId' } ]
+      responses:
+        '202': { description: '已入队，返回 export-video 任务' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /api/projects/{projectId}/timeline:
     get:
       operationId: getProjectsTimeline
@@ -504,7 +885,7 @@ components:
   schemas:
     Engine:
       type: string
-      enum: [breeze, volcengine, custom, demo]
+      enum: [breeze, volcengine-api-key, fish-audio, cosyvoice, indextts, openai-tts, custom, demo]
     ExportPrecheck:
       type: object
       required: [projectId, sceneId, dialogueLineCount, staleLineCount, staleLines, missingAudioLineCount, missingFileLineCount, missingFileLines, pendingLineCount, pendingCharCount, ok]
@@ -577,7 +958,26 @@ components:
         - REFERENCE_UNREADABLE
         - REFERENCE_FILE_MISSING   # 409
         - REFERENCE_NOT_FOUND      # 404
-        - ASR_NOT_IMPLEMENTED      # 501
+        - ASR_NOT_IMPLEMENTED      # 501（历史保留）
+        - ASR_CONFIG_INVALID       # 400，转写服务配置无效
+        - ASR_UNAVAILABLE          # 503，本机未检测到 MLX-Whisper/CLI 或转写服务不可达
+        - ASR_AUTH                 # 502，上游转写服务认证失败（401/403）
+        - ASR_NOT_FOUND            # 502，上游转写接口路径不存在（404）
+        - ASR_TIMEOUT              # 504，转写请求超时
+        - ASR_UPSTREAM             # 422/502，上游转写服务异常或未识别到语音
+        - TTS_CONFIG_INVALID       # 400，语音引擎配置校验失败
+        - TTS_AUTH                 # 语音连接测试上游认证失败
+        - TTS_NOT_FOUND            # 语音连接测试接口 404
+        - TTS_UNREACHABLE          # 语音连接测试网络不可达
+        - TTS_TIMEOUT              # 语音连接测试超时
+        - TTS_UPSTREAM             # 语音连接测试其他上游错误
+        - ONE_CLICK_RUNNING        # 409，一键成片运行中
+        - EPISODE_EMPTY            # 400，分集没有场景
+        - SUBTITLE_FORMAT_INVALID  # 400，不支持的字幕格式
+        - COVER_INVALID            # 400/415，封面格式或内容无效
+        - COVER_TOO_LARGE          # 413，封面超过 10MB
+        - VIDEO_ASPECT_INVALID     # 400，不支持的视频画幅
+        - EXPORT_NO_AUDIO          # 400，范围内没有可导出的对白音频
         - BREEZE_UNREACHABLE       # 503；也是生成 / 一键成片 / 单句试听任务整体停止时的 result.code（预检连不上，或运行中重试 2 次仍连不上）
         - BREEZE_TIMEOUT           # 504
         - BREEZE_UPSTREAM          # 上游 4xx → 422，5xx → 502
@@ -586,6 +986,21 @@ components:
         - BREEZE_ERROR             # 502，其他 Breeze 错误
         - LINE_TAKE_INVALID        # 400，其他单句试听参数错误
         - GENERATION_FAILED        # 任务事件里的 code
+        - REFERENCE_HISTORY_NOT_FOUND # 404，换回的历史参考音不存在
+        - LIBRARY_VOICE_NOT_FOUND  # 404，声优库中找不到该条目
+        - LIBRARY_VOICE_INVALID    # 400，声优库创建参数无效
+        - CHARACTER_MERGE_INVALID  # 400，角色合并参数无效
+        - CANNOT_MERGE_NARRATOR    # 400，禁止删除旁白角色
+        - ONE_CLICK_RUNNING        # 409，一键成片运行中，暂不可变更结构
+        - PROJECT_INVALID          # 400，作品名称或参数无效
+        - PROJECT_HAS_ACTIVE_TASKS # 409，作品仍有排队或运行中的任务，暂不可彻底删除
+        - EPISODE_NOT_FOUND        # 404，分集不存在
+        - EPISODE_EMPTY            # 400，分集尚未分配场景
+        - EPISODE_INVALID          # 400，分集参数无效
+        - EXPORT_NOT_FOUND         # 404，导出成片不存在
+        - CLEANUP_BLOCKED_BY_ACTIVE_TASK # 409，存在进行中的制作任务，暂不可清理磁盘
+        - SCENE_TEXT_EMPTY         # 400，重拆场景文本为空
+        - SCENE_TEXT_TOO_LONG      # 400，重拆场景文本超过长度上限
     WarningCode:
       type: string
       description: 响应 warnings[] 里的代码（请求成功，只是提示）
@@ -649,9 +1064,17 @@ components:
         hasAccessKey: { type: boolean }
         hasLlmApiKey: { type: boolean }
         hasSfxAccessKey: { type: boolean }
+        hasAsrApiKey: { type: boolean }
+        asrApiKeyRequired: { type: boolean }
         secretHint: { $ref: '#/components/schemas/SecretHint' }
         llmSecretHint: { $ref: '#/components/schemas/SecretHint' }
         sfxSecretHint: { $ref: '#/components/schemas/SecretHint' }
+        asrSecretHint: { $ref: '#/components/schemas/SecretHint' }
+        asrProvider: { type: string, enum: [auto, breeze, local-cli, openai-whisper] }
+        asrEndpoint: { type: string }
+        asrModel: { type: string }
+        asrLanguage: { type: string }
+        asrTimeoutMs: { type: integer, minimum: 5000, maximum: 600000, default: 120000 }
         customHeaders: { type: string, description: 'JSON 字符串；名字含 authorization/token/key/secret 的头值显示为 __SAVED_SECRET__，原样回传即保留（地址没变时）' }
         sfxCustomHeaders: { type: string, description: '同 customHeaders 的脱敏规则' }
         sfxTimeoutMs: { type: integer, minimum: 5000, maximum: 1800000, default: 120000, description: '自定义音效 HTTP 请求超时（毫秒）' }
@@ -659,7 +1082,7 @@ components:
         endpoint: { type: string, description: '当前引擎那一槽的地址（resourceId、model、audioFormat 等平铺 TTS 字段同样反映当前引擎）' }
         ttsProviders:
           type: object
-          description: '每个语音引擎各自保存的设置摘要（不含 Key 值；请求头密钥打码）。键为 demo、volcengine-api-key、breeze、custom。只读，PUT 时忽略。'
+          description: '每个语音引擎各自保存的设置摘要（不含 Key 值；请求头密钥打码）。键为 demo、volcengine-api-key、breeze、fish-audio、cosyvoice、indextts、openai-tts、custom。只读，PUT 时忽略。'
           additionalProperties: { $ref: '#/components/schemas/TtsProviderSummary' }
     TtsProviderSummary:
       type: object
@@ -708,6 +1131,8 @@ components:
         breezeVoiceId: { type: string }
         audioUrl: { type: string }
         transcript: { type: string, maxLength: 500 }
+        durationMs: { type: [integer, 'null'] }
+        f0Hz: { type: [number, 'null'], description: '参考音中位数基频（Hz），用于界面展示音高' }
         unchanged: { type: boolean }
         warnings:
           type: array
@@ -760,7 +1185,7 @@ components:
       type: object
       properties:
         id: { type: string }
-        kind: { type: string, enum: [analyze-novel, direction-lab, one-click, export-project, voice-design, line-take, sound-generate] }
+        kind: { type: string, enum: [analyze-novel, direction-lab, one-click, export-project, export-m4b, export-video, voice-design, line-take, sound-generate] }
         projectId: { type: string }
         sceneId: { type: string }
         status:
@@ -859,6 +1284,10 @@ components:
       properties:
         url: { type: string, example: /media/exports/p1-整集.mp3 }
         name: { type: string }
+        format: { type: string, enum: [mp3, m4b, mp4] }
+        srtUrl: { type: string, description: '随片生成的同步 SRT 字幕地址' }
+        lrcUrl: { type: string, description: '随片生成的同步 LRC 歌词地址' }
+        attributionUrl: { type: string, description: '声音素材来源清单地址' }
         durationMs: { type: integer }
         trackCount: { type: integer }
         missingLineIds: { type: array, items: { type: string } }

@@ -4,8 +4,10 @@ import { readConfig } from './config-store.js';
 import { getProject, listPersistentTasks } from './database.js';
 import { resolveProjectTimeline } from './media-store.js';
 import { sendError } from './breeze-routes.js';
+import { mergeCharactersInProject } from './character-merge.js';
 import { acceptLineTake, listLineTakes } from './line-takes.js';
 import { applyResultsToProject, cancelTask, enqueueLineTake, getTask, taskWithQueuePosition, waitForTaskToSettle } from './task-manager.js';
+import { analyzeAndSaveProjectDrift } from './voice-drift.js';
 import { annotateStaleness, exportPrecheck, staleLineCount, voiceReadiness } from './voice-references.js';
 
 const httpError = (status, code, message, details) => Object.assign(new Error(message), { status, code, ...(details ? { details } : {}) });
@@ -30,18 +32,24 @@ const lineAnnotated = async (payload) => {
   return { ...payload, line: line || null };
 };
 
-export function latestEpisodeExport(projectId) {
-  const task = listPersistentTasks(projectId, 100).find((item) => (item.kind === 'export-project' || item.kind === 'one-click') && item.status === 'completed' && item.result?.url);
+export function latestEpisodeExport(projectId, { episodeId = '' } = {}) {
+  const task = listPersistentTasks(projectId, 100).find((item) => {
+    if (item.status !== 'completed' || !item.result?.url) return false;
+    if (episodeId) return item.kind === 'export-project' && item.result?.episodeId === episodeId;
+    return (item.kind === 'export-project' && !item.result?.episodeId) || item.kind === 'one-click';
+  });
   if (!task) return null;
   const { url, name, durationMs, lufs = null, lufsReason = null, targetLufs = null, staleLineCount: exportedStale = null } = task.result;
   return { taskId: task.id, kind: task.kind, completedAt: task.completedAt, url, name, durationMs, lufs, lufsReason: lufs === null ? (lufsReason || 'NOT_MEASURED') : null, targetLufs, staleLineCount: Number.isInteger(exportedStale) ? exportedStale : null };
 }
 
 // staleLineCount = 现在过期的对白句数；lastExport.staleLineCount = 那次导出时的（旧导出为 null）。
-export async function projectTimeline(project, config) {
-  const timeline = await resolveProjectTimeline(project);
-  const lastExport = latestEpisodeExport(project.id);
-  return { ...timeline, staleLineCount: staleLineCount(config, project), lufs: lastExport?.lufs ?? null, lufsReason: lastExport ? lastExport.lufsReason : 'NOT_EXPORTED', lastExport };
+export async function projectTimeline(project, config, { episodeId = '' } = {}) {
+  const timeline = await resolveProjectTimeline(project, episodeId ? { episodeId } : {});
+  const lastExport = latestEpisodeExport(project.id, { episodeId });
+  const episode = episodeId ? (project.state?.episodes || []).find((item) => item.id === episodeId) : null;
+  const stale = episode ? staleLineCount(config, project, { sceneIds: episode.sceneIds }) : staleLineCount(config, project);
+  return { ...timeline, staleLineCount: stale, lufs: lastExport?.lufs ?? null, lufsReason: lastExport ? lastExport.lufsReason : 'NOT_EXPORTED', lastExport };
 }
 
 export function registerProductionRoutes(app) {
@@ -80,24 +88,32 @@ export function registerProductionRoutes(app) {
     } catch (error) { sendError(response, error, next); }
   });
 
-  // 整集时间轴：每句在成片里的起止（ms），和最近一次整集导出（含一键成片）
+  // 整集/分集时间轴：每句在成片里的起止（ms），和最近一次导出（含一键成片）
   // 测得的响度。lufs 是那次导出的成片的，之后改过的台词不会反映进去。
   app.get('/api/projects/:projectId/timeline', async (request, response, next) => {
     try {
       const project = getProject(request.params.projectId);
       if (!project) throw httpError(404, 'PROJECT_NOT_FOUND', '项目不存在');
-      response.json({ projectId: project.id, ...(await projectTimeline(project, await readConfig())) });
+      const episodeId = typeof request.query.episodeId === 'string' && request.query.episodeId ? request.query.episodeId : '';
+      response.json({ projectId: project.id, ...(await projectTimeline(project, await readConfig(), { episodeId })) });
     } catch (error) { sendError(response, error, next); }
   });
 
-  // 导出前检查：staleLineCount / staleLines / missingAudioLineCount（?sceneId= 只看一场）。
+  // 导出前检查：staleLineCount / staleLines / missingAudioLineCount（?sceneId= 看单场，?episodeId= 看分集）。
   app.get('/api/projects/:projectId/export-precheck', async (request, response, next) => {
     try {
       const project = getProject(request.params.projectId);
       if (!project) throw httpError(404, 'PROJECT_NOT_FOUND', '项目不存在');
       const sceneId = typeof request.query.sceneId === 'string' && request.query.sceneId ? request.query.sceneId : null;
+      const episodeId = typeof request.query.episodeId === 'string' && request.query.episodeId ? request.query.episodeId : null;
       if (sceneId && !(project.state.scenes || []).some((scene) => scene.id === sceneId)) throw httpError(404, 'SCENE_NOT_FOUND', '场景不存在');
-      response.json(exportPrecheck(await readConfig(), project, { sceneId }));
+      let sceneIds = null;
+      if (episodeId) {
+        const episode = (project.state.episodes || []).find((item) => item.id === episodeId);
+        if (!episode) throw httpError(404, 'EPISODE_NOT_FOUND', '分集不存在');
+        sceneIds = episode.sceneIds || [];
+      }
+      response.json(exportPrecheck(await readConfig(), project, { sceneId, episodeId, sceneIds }));
     } catch (error) { sendError(response, error, next); }
   });
 
@@ -106,6 +122,51 @@ export function registerProductionRoutes(app) {
       const project = getProject(request.params.projectId);
       if (!project) throw httpError(404, 'PROJECT_NOT_FOUND', '项目不存在');
       response.json(voiceReadiness(await readConfig(), project.state));
+    } catch (error) { sendError(response, error, next); }
+  });
+
+  // 合并重复角色：把 sourceRoleId 的台词原子迁入 targetRoleId。
+  app.post('/api/projects/:projectId/characters/merge', async (request, response, next) => {
+    try {
+      const body = request.body || {};
+      const outcome = mergeCharactersInProject(request.params.projectId, {
+        sourceRoleId: body.sourceRoleId,
+        targetRoleId: body.targetRoleId,
+        keepVoice: body.keepVoice,
+      });
+      const config = await readConfig();
+      response.json({
+        project: annotateStaleness(config, outcome.project),
+        mergedLineCount: outcome.mergedLineCount,
+        affectedSceneCount: outcome.affectedSceneCount,
+        sourceRoleId: outcome.sourceRoleId,
+        targetRoleId: outcome.targetRoleId,
+        sourceName: outcome.sourceName,
+        targetName: outcome.targetName,
+        keepVoice: outcome.keepVoice,
+      });
+    } catch (error) { sendError(response, error, next); }
+  });
+
+  // 声纹偏离复检：对当前作品已生成对白执行 MFCC+F0 留一法（含参考音锚定）复检并写回每句 voiceDrift。
+  app.post('/api/projects/:projectId/voice-drift/check', async (request, response, next) => {
+    try {
+      const project = getProject(request.params.projectId);
+      if (!project) throw httpError(404, 'PROJECT_NOT_FOUND', '项目不存在');
+      const sceneId = typeof request.body?.sceneId === 'string' && request.body.sceneId ? request.body.sceneId : null;
+      if (sceneId && !(project.state.scenes || []).some((scene) => scene.id === sceneId)) throw httpError(404, 'SCENE_NOT_FOUND', '场景不存在');
+      const config = await readConfig();
+      const outcome = await analyzeAndSaveProjectDrift(project.id, config, { sceneId });
+      response.json({
+        projectId: project.id,
+        method: outcome.method,
+        checkedLineCount: outcome.checkedLineCount,
+        flaggedLineCount: outcome.flaggedLineCount,
+        insufficientLineCount: outcome.insufficientLineCount,
+        skippedLineCount: outcome.skippedLineCount,
+        roles: outcome.roles,
+        project: annotateStaleness(config, outcome.project),
+      });
     } catch (error) { sendError(response, error, next); }
   });
 }

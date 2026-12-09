@@ -2,7 +2,7 @@
 // JSX so node:test can cover it directly — it is a display-only twin of the
 // server's resolveSceneTimeline (media-store.js), which stays the render
 // source of truth.
-import { defaultFadeInMs, defaultFadeOutMs, defaultGainDb, defaultLoop, parseLegacyStartMs, resolveGapAfterMs, sfxCursorAdvanceMs } from '../../shared/mix-defaults.mjs';
+import { defaultFadeInMs, defaultFadeOutMs, defaultGainDb, defaultLoop, nextDialogueCursorMs, parseLegacyStartMs, resolveGapAfterMs, sfxCursorAdvanceMs } from '../../shared/mix-defaults.mjs';
 
 function numberValue(value, fallback) {
   const number = Number(value);
@@ -19,6 +19,7 @@ export function defaultMix(line) {
     fadeInMs: line.mix?.fadeInMs ?? defaultFadeInMs(line.type),
     fadeOutMs: line.mix?.fadeOutMs ?? defaultFadeOutMs(line.type),
     pan: line.mix?.pan ?? 0,
+    panEnd: line.mix?.panEnd ?? '',
     gapAfterMs: resolveGapAfterMs(line),
     loop: line.mix?.loop ?? defaultLoop(line.type),
   };
@@ -48,8 +49,11 @@ export function timelinePreview(scene, durationByLine) {
     const legacyStartMs = !isDialogue ? parseLegacyStartMs(line.time) : null;
     const autoAnchorSfx = isSfx && explicitStartMs === null && legacyStartMs === null;
     const startMs = explicitStartMs ?? (isDialogue ? cursorMs : autoAnchorSfx ? cursorMs : (legacyStartMs ?? 0));
-    if (isDialogue) cursorMs = Math.max(cursorMs, startMs + durationMs + Math.max(0, Math.min(10_000, numberValue(mix.gapAfterMs, 320))));
-    else if (autoAnchorSfx && hasAudio) cursorMs = Math.max(cursorMs, startMs + sfxCursorAdvanceMs(durationMs));
+    if (isDialogue) {
+      cursorMs = nextDialogueCursorMs({ startMs, durationMs, gapAfterMs: mix.gapAfterMs, prevCursorMs: cursorMs });
+    } else if (autoAnchorSfx && hasAudio) {
+      cursorMs = Math.max(cursorMs, startMs + sfxCursorAdvanceMs(durationMs));
+    }
     tracks.push({ line, startMs, durationMs, loop: !isDialogue && mix.loop, hasAudio, explicitDuration: explicitDurationMs !== null });
   }
   let totalMs = Math.max(cursorMs, ...tracks.map((track) => track.startMs + track.durationMs), 0);

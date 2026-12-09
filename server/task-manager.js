@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { access, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { mergeAnalyzedCharacters } from './character-meta.js';
-import { mergeAppendedAnalysis } from './append-analysis.js';
+import { mergeAppendedAnalysis, preserveVoicesOnReplace, replaceChapterScenes } from './append-analysis.js';
 import path from 'node:path';
 import { readConfig } from './config-store.js';
-import { audioContentHash, cacheAudio, createPersistentTask, deleteAudioCache, findCachedAudio, getPersistentTask, getProject, listAudioCache, listProjects, markBookChapterFailed, markBookChapterImported, nextQueuedTask, requestTaskCancellation, soundContentHash, touchCachedAudio, updatePersistentTask, updateProject } from './database.js';
+import { audioContentHash, cacheAudio, createPersistentTask, deleteAudioCache, findCachedAudio, getPersistentTask, getProject, isVoiceFileReferenced, listAudioCache, listProjects, markBookChapterFailed, markBookChapterImported, nextQueuedTask, recordProjectExport, requestTaskCancellation, soundContentHash, touchCachedAudio, updatePersistentTask, updateProject } from './database.js';
 import { exportProjectTimeline, probeDuration, runtimePaths, saveMedia } from './media-store.js';
 import { synthesize, synthesizeSound } from './model-adapters.js';
 import { analyzeNovel } from './story-analyzer.js';
@@ -16,6 +16,8 @@ import { cancelJobEverywhere, laneFor, PRIORITY, queuePositionOf } from './breez
 import { BreezeError, breezeHealth, isBreezeConnectionError } from './breeze.js';
 import { createVoiceDesignJob, runVoiceDesignTask } from './voice-design.js';
 import { createLineTakeJob, runLineTakeTask } from './line-takes.js';
+import { analyzeAndSaveProjectDrift } from './voice-drift.js';
+import { exportProjectM4b, exportProjectVideo, writeSidecarSubtitles } from './publish-export.js';
 
 const MAX_CONCURRENCY = 2;
 const INTERACTIVE_SLOTS = 1;
@@ -56,7 +58,7 @@ async function evictAudioCacheIfNeeded(limitGb) {
   const limitBytes = (Number(limitGb) || 0) * 1024 ** 3;
   if (!limitBytes) return;
   const referenced = new Set();
-  for (const summary of listProjects()) {
+  for (const summary of listProjects({ includeArchived: true })) {
     const project = getProject(summary.id);
     for (const scene of project?.state?.scenes || []) {
       for (const line of scene.lines || []) {
@@ -66,6 +68,8 @@ async function evictAudioCacheIfNeeded(limitGb) {
     }
     // 单句试听（A/B 历史）引用的缓存文件也保留，否则“采用旧试听”会 410。
     for (const record of Object.values(project?.state?.lineTakes || {})) for (const take of record?.takes || []) if (take.audioUrl) referenced.add(path.basename(take.audioUrl));
+    for (const ref of Object.values(project?.state?.voiceReferences || {})) if (ref?.audioUrl) referenced.add(path.basename(ref.audioUrl));
+    for (const list of Object.values(project?.state?.voiceReferenceHistory || {})) for (const ref of list || []) if (ref?.audioUrl) referenced.add(path.basename(ref.audioUrl));
   }
   let total = 0;
   const entries = [];
@@ -78,7 +82,8 @@ async function evictAudioCacheIfNeeded(limitGb) {
   for (const entry of entries) {
     if (total <= limitBytes) break;
     deleteAudioCache(entry.row.content_hash);
-    if (!referenced.has(path.basename(entry.row.url))) await unlink(entry.file).catch(() => {});
+    const base = path.basename(entry.row.url);
+    if (!referenced.has(base) && !isVoiceFileReferenced(base)) await unlink(entry.file).catch(() => {});
     total -= entry.size;
   }
 }
@@ -206,17 +211,18 @@ export async function runGenerationRequests(config, requests, { projectId, scene
       const resolved = resolveReferenceRequest(config, projectState, { ...request, text: applyPronunciation(request.text, projectDictionary) });
       const contentHash = audioContentHash(config, resolved);
       const cached = findCachedAudio(contentHash);
+      const reqSeed = Number.isSafeInteger(request.seed) ? { requestSeed: request.seed } : {};
       if (await validCache(cached)) {
         // Hit: record last_used_at only (eviction is LRU). created_at must keep
         // meaning "when this audio was generated" — re-inserting it made every
         // cache hit look like a fresh render (0005).
         touchCachedAudio(contentHash);
-        results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: cached.url, mime: cached.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: true, createdAt: Date.now() });
+        results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: cached.url, mime: cached.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: true, ...reqSeed, createdAt: Date.now() });
       } else {
         const recovered = await recoverCachedAudioFromDisk(contentHash);
         if (recovered) {
           cacheAudio({ contentHash, url: recovered.url, mime: recovered.mime, provider: config.provider || '', model: config.model || '', voiceId: resolved.voiceId || '' });
-          results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: recovered.url, mime: recovered.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: true, createdAt: Date.now() });
+          results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: recovered.url, mime: recovered.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: true, ...reqSeed, createdAt: Date.now() });
         } else {
           if (preflightPending) {
             preflightPending = false;
@@ -248,7 +254,7 @@ export async function runGenerationRequests(config, requests, { projectId, scene
           const extension = extensionForMime(audio.mime, config.audioFormat);
           const saved = await saveMedia(contentHash, extension, audio.buffer);
           cacheAudio({ contentHash, url: saved.url, mime: audio.mime, provider: config.provider || '', model: config.model || '', voiceId: resolved.voiceId || '' });
-          results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: saved.url, mime: audio.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: false, ...(Number.isSafeInteger(audio.seed) ? { seed: audio.seed } : {}), usage: audio.usage || null, usageExpected: config.provider === 'volcengine-api-key', createdAt: Date.now() });
+          results.push({ lineId: request.lineId, sceneId: request.sceneId || sceneId, url: saved.url, mime: audio.mime, text: request.text, synthesizedText: resolved.text, contentHash, voiceId: resolved.voiceId || '', engine: config.provider || '', cached: false, ...reqSeed, ...(Number.isSafeInteger(audio.seed) ? { seed: audio.seed } : {}), usage: audio.usage || null, usageExpected: config.provider === 'volcengine-api-key', createdAt: Date.now() });
         }
       }
     } catch (error) {
@@ -312,7 +318,10 @@ async function runGenerationTask(task, config) {
       });
       return;
     }
-    if (!isDirectionLab) applyResultsToProject(task.projectId, task.sceneId, outcome.results);
+    if (!isDirectionLab) {
+      applyResultsToProject(task.projectId, task.sceneId, outcome.results);
+      if (outcome.results.length) await analyzeAndSaveProjectDrift(task.projectId, config).catch(() => {});
+    }
     await evictAudioCacheIfNeeded(config.cacheLimitGb);
     const { results, failures } = outcome;
     const { cacheHits, billedCharacters, freshCount, missingUsageCount } = summarizeBilling(results);
@@ -431,29 +440,228 @@ async function runTask(task) {
     return;
   }
   if (task.kind === 'export-project') {
-    updatePersistentTask(task.id, { status: 'running', progress: 5, message: '正在准备整集时间轴', startedAt: Date.now(), error: '' });
+    const episodeId = String(task.payload?.episodeId || '');
+    const sceneIds = Array.isArray(task.payload?.sceneIds) && task.payload.sceneIds.length ? task.payload.sceneIds : null;
+    updatePersistentTask(task.id, { status: 'running', progress: 5, message: episodeId ? '正在准备分集时间轴' : '正在准备整集时间轴', startedAt: Date.now(), error: '' });
     try {
       const project = getProject(task.projectId);
       if (!project) throw new Error('导出目标项目不存在');
       const result = await exportProjectTimeline({
-        project, targetLufs: config.targetLufs,
+        project, targetLufs: config.targetLufs, episodeId, sceneIds,
         shouldCancel: () => Boolean(getPersistentTask(task.id)?.cancelRequested),
         onProgress: ({ progress, message }) => updatePersistentTask(task.id, { progress, message }),
       });
-      result.staleLineCount = staleLineCount(config, project);
-      // The attribution sheet rides along with the episode: the creator sees
-      // exactly which sound assets went into it and what each source permits.
+      const exportedSceneIds = (result.scenes || []).map((item) => item.sceneId);
+      result.staleLineCount = staleLineCount(config, project, (episodeId || sceneIds) ? { sceneIds: exportedSceneIds } : {});
+      // 随片生成同步字幕（.srt / .lrc）与来源清单
       try {
-        const lines = (project.state.scenes || []).flatMap((scene) => scene.lines || []);
+        const baseName = String(result.name || '').replace(/\.[^.]+$/, '');
+        const publish = project.state?.publishSettings || {};
+        const sidecars = await writeSidecarSubtitles({
+          project,
+          timeline: result,
+          baseName,
+          title: result.episodeTitle ? `${project.name} · ${result.episodeTitle}` : project.name,
+          artist: publish.author || '声场',
+          album: project.name,
+          includeSpeaker: publish.includeSpeaker !== false,
+        });
+        if (sidecars.srtUrl) result.srtUrl = sidecars.srtUrl;
+        if (sidecars.lrcUrl) result.lrcUrl = sidecars.lrcUrl;
+      } catch { /* subtitle sidecar is best-effort */ }
+      try {
+        const exportedSet = new Set(exportedSceneIds);
+        const targetScenes = (episodeId || sceneIds)
+          ? (project.state.scenes || []).filter((scene) => exportedSet.has(scene.id))
+          : (project.state.scenes || []);
+        const lines = targetScenes.flatMap((scene) => scene.lines || []);
         const attribution = buildAttribution({ lines, assets: project.state.assets || [], builtinIndex: await ensureBuiltinAssets() });
         const name = String(result.name || '').replace(/\.[^.]+$/, '');
         await writeFile(path.join(runtimePaths.EXPORT_DIR, `${name}-来源清单.txt`), `${attribution}\n`, 'utf8');
         result.attributionUrl = `/media/exports/${encodeURIComponent(`${name}-来源清单.txt`)}`;
       } catch { /* attribution is best-effort; the export itself is done */ }
-      updatePersistentTask(task.id, { status: 'completed', progress: 100, message: `整集导出完成，共 ${result.sceneCount} 个场景`, result, completedAt: Date.now() });
+      try {
+        recordProjectExport({
+          projectId: project.id,
+          scope: result.scope || (episodeId ? 'episode' : 'full'),
+          format: 'mp3',
+          episodeId: result.episodeId || episodeId,
+          title: result.episodeTitle || `${project.name} · 整集`,
+          filename: result.name,
+          url: result.url,
+          attributionUrl: result.attributionUrl || '',
+          srtUrl: result.srtUrl || '',
+          lrcUrl: result.lrcUrl || '',
+          durationMs: result.durationMs,
+          sceneCount: result.sceneCount,
+          trackCount: result.trackCount,
+          sizeBytes: result.sizeBytes || 0,
+          lufs: result.lufs,
+          targetLufs: result.targetLufs,
+          staleLineCount: result.staleLineCount,
+          taskId: task.id,
+        });
+      } catch { /* recording export history is best-effort */ }
+      const doneMessage = result.episodeTitle
+        ? `分集「${result.episodeTitle}」导出完成，共 ${result.sceneCount} 个场景`
+        : `整集导出完成，共 ${result.sceneCount} 个场景`;
+      updatePersistentTask(task.id, { status: 'completed', progress: 100, message: doneMessage, result, completedAt: Date.now() });
     } catch (error) {
-      if (error.code === 'TASK_CANCELLED') updatePersistentTask(task.id, { status: 'cancelled', message: '整集导出已取消', error: '', completedAt: Date.now() });
-      else updatePersistentTask(task.id, { status: 'failed', message: '整集导出失败', error: error.message, completedAt: Date.now() });
+      if (error.code === 'TASK_CANCELLED') updatePersistentTask(task.id, { status: 'cancelled', message: episodeId ? '分集导出已取消' : '整集导出已取消', error: '', completedAt: Date.now() });
+      else updatePersistentTask(task.id, { status: 'failed', message: episodeId ? '分集导出失败' : '整集导出失败', error: error.message, completedAt: Date.now() });
+    }
+    return;
+  }
+  if (task.kind === 'export-m4b') {
+    const payload = task.payload || {};
+    const episodeId = String(payload.episodeId || '');
+    const sceneId = String(payload.sceneId || '');
+    const sceneIds = Array.isArray(payload.sceneIds) && payload.sceneIds.length ? payload.sceneIds : null;
+    updatePersistentTask(task.id, { status: 'running', progress: 5, message: '正在准备 M4B 有声书时间轴与章节', startedAt: Date.now(), error: '' });
+    try {
+      const project = getProject(task.projectId);
+      if (!project) throw new Error('导出目标项目不存在');
+      const result = await exportProjectM4b({
+        project,
+        targetLufs: config.targetLufs,
+        episodeId,
+        sceneId,
+        sceneIds,
+        author: payload.author || '',
+        coverTheme: payload.coverTheme || '',
+        includeSpeaker: payload.includeSpeaker !== false,
+        shouldCancel: () => Boolean(getPersistentTask(task.id)?.cancelRequested),
+        onProgress: ({ progress, message }) => updatePersistentTask(task.id, { progress, message }),
+      });
+      const exportedSceneIds = (result.scenes || []).map((item) => item.sceneId);
+      result.staleLineCount = staleLineCount(config, project, (episodeId || sceneId || sceneIds) ? { sceneIds: exportedSceneIds } : {});
+      try {
+        const exportedSet = new Set(exportedSceneIds);
+        const targetScenes = (episodeId || sceneId || sceneIds)
+          ? (project.state.scenes || []).filter((scene) => exportedSet.has(scene.id))
+          : (project.state.scenes || []);
+        const lines = targetScenes.flatMap((scene) => scene.lines || []);
+        const attribution = buildAttribution({ lines, assets: project.state.assets || [], builtinIndex: await ensureBuiltinAssets() });
+        const name = String(result.name || '').replace(/\.[^.]+$/, '');
+        await writeFile(path.join(runtimePaths.EXPORT_DIR, `${name}-来源清单.txt`), `${attribution}\n`, 'utf8');
+        result.attributionUrl = `/media/exports/${encodeURIComponent(`${name}-来源清单.txt`)}`;
+      } catch { /* attribution is best-effort */ }
+      try {
+        recordProjectExport({
+          projectId: project.id,
+          scope: result.scope || (sceneId ? 'scene' : episodeId ? 'episode' : 'full'),
+          format: 'm4b',
+          episodeId: result.episodeId || episodeId,
+          sceneId: result.sceneId || sceneId,
+          title: result.episodeTitle || result.sceneTitle || `${project.name} · M4B 有声书`,
+          filename: result.name,
+          url: result.url,
+          attributionUrl: result.attributionUrl || '',
+          srtUrl: result.srtUrl || '',
+          lrcUrl: result.lrcUrl || '',
+          meta: { chapterCount: result.chapterCount || 0, coverTheme: result.coverTheme || '' },
+          durationMs: result.durationMs,
+          sceneCount: result.sceneCount,
+          trackCount: result.trackCount,
+          sizeBytes: result.sizeBytes || 0,
+          lufs: result.lufs,
+          targetLufs: result.targetLufs,
+          staleLineCount: result.staleLineCount,
+          taskId: task.id,
+        });
+      } catch { /* best-effort */ }
+      updatePersistentTask(task.id, {
+        status: 'completed',
+        progress: 100,
+        message: `M4B 有声书导出完成，共 ${result.chapterCount} 个章节`,
+        result,
+        completedAt: Date.now(),
+      });
+    } catch (error) {
+      if (error.code === 'TASK_CANCELLED') updatePersistentTask(task.id, { status: 'cancelled', message: 'M4B 导出已取消', error: '', completedAt: Date.now() });
+      else updatePersistentTask(task.id, { status: 'failed', message: 'M4B 导出失败', error: error.message, completedAt: Date.now() });
+    }
+    return;
+  }
+  if (task.kind === 'export-video') {
+    const payload = task.payload || {};
+    const episodeId = String(payload.episodeId || '');
+    const sceneId = String(payload.sceneId || '');
+    const sceneIds = Array.isArray(payload.sceneIds) && payload.sceneIds.length ? payload.sceneIds : null;
+    updatePersistentTask(task.id, { status: 'running', progress: 5, message: '正在准备 MP4 视频成片混音与字幕', startedAt: Date.now(), error: '' });
+    try {
+      const project = getProject(task.projectId);
+      if (!project) throw new Error('导出目标项目不存在');
+      const result = await exportProjectVideo({
+        project,
+        targetLufs: config.targetLufs,
+        episodeId,
+        sceneId,
+        sceneIds,
+        aspect: payload.aspect || '',
+        coverTheme: payload.coverTheme || '',
+        author: payload.author || '',
+        burnSubtitles: payload.burnSubtitles,
+        includeSpeaker: payload.includeSpeaker,
+        showWaveform: payload.showWaveform,
+        shouldCancel: () => Boolean(getPersistentTask(task.id)?.cancelRequested),
+        onProgress: ({ progress, message }) => updatePersistentTask(task.id, { progress, message }),
+      });
+      const exportedSceneIds = (result.scenes || []).map((item) => item.sceneId);
+      result.staleLineCount = staleLineCount(config, project, (episodeId || sceneId || sceneIds) ? { sceneIds: exportedSceneIds } : {});
+      try {
+        const exportedSet = new Set(exportedSceneIds);
+        const targetScenes = (episodeId || sceneId || sceneIds)
+          ? (project.state.scenes || []).filter((scene) => exportedSet.has(scene.id))
+          : (project.state.scenes || []);
+        const lines = targetScenes.flatMap((scene) => scene.lines || []);
+        const attribution = buildAttribution({ lines, assets: project.state.assets || [], builtinIndex: await ensureBuiltinAssets() });
+        const name = String(result.name || '').replace(/\.[^.]+$/, '');
+        await writeFile(path.join(runtimePaths.EXPORT_DIR, `${name}-来源清单.txt`), `${attribution}\n`, 'utf8');
+        result.attributionUrl = `/media/exports/${encodeURIComponent(`${name}-来源清单.txt`)}`;
+      } catch { /* attribution is best-effort */ }
+      try {
+        recordProjectExport({
+          projectId: project.id,
+          scope: result.scope || (sceneId ? 'scene' : episodeId ? 'episode' : 'full'),
+          format: 'mp4',
+          episodeId: result.episodeId || episodeId,
+          sceneId: result.sceneId || sceneId,
+          title: result.episodeTitle || result.sceneTitle || `${project.name} · 视频成片`,
+          filename: result.name,
+          url: result.url,
+          attributionUrl: result.attributionUrl || '',
+          srtUrl: result.srtUrl || '',
+          lrcUrl: result.lrcUrl || '',
+          meta: {
+            aspect: result.aspect,
+            width: result.width,
+            height: result.height,
+            coverTheme: result.coverTheme,
+            burnSubtitles: result.burnSubtitles,
+            showWaveform: result.showWaveform,
+            cueCount: result.cueCount || 0,
+          },
+          durationMs: result.durationMs,
+          sceneCount: result.sceneCount,
+          trackCount: result.trackCount,
+          sizeBytes: result.sizeBytes || 0,
+          lufs: result.lufs,
+          targetLufs: result.targetLufs,
+          staleLineCount: result.staleLineCount,
+          taskId: task.id,
+        });
+      } catch { /* best-effort */ }
+      updatePersistentTask(task.id, {
+        status: 'completed',
+        progress: 100,
+        message: `MP4 视频成片导出完成（${result.width}×${result.height} · ${result.sceneCount} 场）`,
+        result,
+        completedAt: Date.now(),
+      });
+    } catch (error) {
+      if (error.code === 'TASK_CANCELLED') updatePersistentTask(task.id, { status: 'cancelled', message: '视频导出已取消', error: '', completedAt: Date.now() });
+      else updatePersistentTask(task.id, { status: 'failed', message: '视频导出失败', error: error.message, completedAt: Date.now() });
     }
     return;
   }
@@ -479,7 +687,23 @@ async function runTask(task) {
       const before = getProject(task.projectId);
       if (!before) throw new Error('分析目标项目不存在');
       const append = Boolean(task.payload.appendScenes);
-      const analyzed = await analyzeNovel(config, { ...task.payload, seedCharacters: append ? before.state?.characters || [] : [], seedPreviousScene: append ? before.state?.scenes?.at(-1) || null : null }, {
+      const replaceChapter = Boolean(task.payload.replaceChapter);
+      const replaceSceneIds = Array.isArray(task.payload.replaceSceneIds) ? task.payload.replaceSceneIds.filter(Boolean) : [];
+      const isScopedReplace = replaceChapter || replaceSceneIds.length > 0;
+      const keepCharacters = append || isScopedReplace;
+      const seedPreviousScene = (() => {
+        const existingScenes = before.state?.scenes || [];
+        if (replaceSceneIds.length) {
+          const idx = existingScenes.findIndex((scene) => replaceSceneIds.includes(scene.id));
+          return idx > 0 ? existingScenes[idx - 1] : null;
+        }
+        if (replaceChapter && task.payload.bookId && Number.isInteger(task.payload.chapterIndex)) {
+          const idx = existingScenes.findIndex((scene) => scene.sourceBookId === task.payload.bookId && scene.sourceChapterIndex === task.payload.chapterIndex);
+          return idx > 0 ? existingScenes[idx - 1] : null;
+        }
+        return append ? existingScenes.at(-1) || null : null;
+      })();
+      const analyzed = await analyzeNovel(config, { ...task.payload, seedCharacters: keepCharacters ? before.state?.characters || [] : [], seedPreviousScene }, {
         shouldCancel: () => Boolean(getPersistentTask(task.id)?.cancelRequested),
         onProgress: ({ current, total, progress, message }) => updatePersistentTask(task.id, { progress, message: message || `正在拆解原文 ${current} / ${total} 段` }),
         // Chunk checkpoints land in the task payload; retryTask copies the
@@ -493,24 +717,64 @@ async function runTask(task) {
       if (!project) throw new Error('分析目标项目不存在');
       let state;
       let sourceText;
+      let nextName = analyzed.name;
+      let writtenSceneIds = [];
+      let replacedSceneCount = 0;
       const chapterTitle = String(task.payload.chapterTitle || '').trim();
+      const bookId = String(task.payload.bookId || '');
+      const chapterIndex = Number.isInteger(task.payload.chapterIndex) ? task.payload.chapterIndex : null;
       const renumber = (scenes) => scenes.map((scene, index) => ({ ...scene, number: String(index + 1).padStart(2, '0') }));
-      if (append) {
+      const tagChapter = (scenes) => (bookId && chapterIndex !== null
+        ? scenes.map((scene) => ({ ...scene, sourceBookId: bookId, sourceChapterIndex: chapterIndex, sourceChapterTitle: chapterTitle }))
+        : scenes);
+
+      if (isScopedReplace) {
+        const replaced = replaceChapterScenes(project.state, analyzed, {
+          bookId,
+          chapterIndex,
+          chapterTitle,
+          previousSceneIds: Array.isArray(task.payload.previousSceneIds) ? task.payload.previousSceneIds : [],
+          replaceSceneIds,
+          labelScenes: labelChapterScenes,
+        });
+        state = replaced.state;
+        writtenSceneIds = replaced.newScenes.map((scene) => scene.id);
+        replacedSceneCount = replaced.replacedSceneIds.length;
+        sourceText = project.sourceText || task.payload.text;
+        nextName = project.name;
+      } else if (append) {
         const merged = mergeAppendedAnalysis(project.state, analyzed);
-        const scenes = renumber([...(project.state.scenes || []), ...labelChapterScenes(merged.scenes, chapterTitle)]);
+        const addedScenes = tagChapter(labelChapterScenes(merged.scenes, chapterTitle));
+        writtenSceneIds = addedScenes.map((scene) => scene.id);
+        const scenes = renumber([...(project.state.scenes || []), ...addedScenes]);
         state = { ...project.state, characters: merged.characters, scenes, breakdown: analyzed.breakdown };
         // 逐章导入时 sourceText 跟着累积，保证“查看小说原文”是完整的已导入内容。
         sourceText = project.sourceText ? `${project.sourceText}\n\n${task.payload.text}` : task.payload.text;
       } else {
-        state = { ...project.state, characters: mergeAnalyzedCharacters(project.state.characters, analyzed.characters), scenes: renumber(labelChapterScenes(analyzed.scenes, chapterTitle)), assets: project.state.assets || [], breakdown: analyzed.breakdown };
+        const preserved = preserveVoicesOnReplace(project.state, analyzed);
+        const freshScenes = renumber(tagChapter(labelChapterScenes(preserved.scenes, chapterTitle)));
+        writtenSceneIds = freshScenes.map((scene) => scene.id);
+        state = { ...project.state, characters: preserved.characters, scenes: freshScenes, assets: project.state.assets || [], breakdown: analyzed.breakdown };
         sourceText = task.payload.text;
       }
-      updateProject(task.projectId, { name: analyzed.name, genre: analyzed.genre || project.genre, sourceFilename: task.payload.filename, sourceText, trustedAudio: true, state });
-      // 这本书的章节进度：只有项目写入成功后才标记已导入，失败可在导入记录里看到原因。
-      const bookId = String(task.payload.bookId || '');
-      const chapterIndex = Number.isInteger(task.payload.chapterIndex) ? task.payload.chapterIndex : null;
-      if (bookId && chapterIndex !== null) markBookChapterImported(bookId, chapterIndex, { taskId: task.id, sceneCount: analyzed.scenes.length });
-      updatePersistentTask(task.id, { status: 'completed', progress: 100, message: `拆解完成，共 ${analyzed.scenes.length} 个场景`, result: { sceneCount: analyzed.scenes.length, characterCount: analyzed.characters.length, breakdown: analyzed.breakdown, ...(bookId ? { bookId, chapterIndex, chapterTitle: task.payload.chapterTitle || '' } : {}) }, completedAt: Date.now() });
+      updateProject(task.projectId, { name: nextName, genre: analyzed.genre || project.genre, sourceFilename: task.payload.filename || project.sourceFilename, sourceText, trustedAudio: true, state });
+      // 这本书的章节进度：只有项目写入成功后才标记已导入并记录场景 ID，失败可在导入记录里看到原因。
+      if (bookId && chapterIndex !== null) markBookChapterImported(bookId, chapterIndex, { taskId: task.id, sceneCount: writtenSceneIds.length, sceneIds: writtenSceneIds });
+      const doneMsg = isScopedReplace
+        ? `重拆完成：新生成 ${writtenSceneIds.length} 个场景${replacedSceneCount ? `（已替换 ${replacedSceneCount} 个旧场景，已锁定音色已保留）` : ''}`
+        : `拆解完成，共 ${writtenSceneIds.length} 个场景`;
+      updatePersistentTask(task.id, {
+        status: 'completed', progress: 100, message: doneMsg,
+        result: {
+          sceneCount: writtenSceneIds.length,
+          replacedSceneCount,
+          characterCount: analyzed.characters.length,
+          breakdown: analyzed.breakdown,
+          ...(isScopedReplace ? { replaced: true } : {}),
+          ...(bookId ? { bookId, chapterIndex, chapterTitle: task.payload.chapterTitle || '' } : {}),
+        },
+        completedAt: Date.now(),
+      });
     } catch (error) {
       const bookId = String(task.payload.bookId || '');
       const chapterIndex = Number.isInteger(task.payload.chapterIndex) ? task.payload.chapterIndex : null;
@@ -558,7 +822,22 @@ export function enqueueGeneration(input) {
 }
 
 export function enqueueNovelAnalysis(input) {
-  const task = createPersistentTask({ kind: 'analyze-novel', projectId: input.projectId, payload: { text: input.text, filename: input.filename, name: input.name, appendScenes: Boolean(input.appendScenes), chapterTitle: String(input.chapterTitle || ''), bookId: String(input.bookId || ''), chapterIndex: Number.isInteger(input.chapterIndex) ? input.chapterIndex : null } });
+  const task = createPersistentTask({
+    kind: 'analyze-novel',
+    projectId: input.projectId,
+    payload: {
+      text: input.text,
+      filename: input.filename,
+      name: input.name,
+      appendScenes: Boolean(input.appendScenes),
+      replaceChapter: Boolean(input.replaceChapter),
+      previousSceneIds: Array.isArray(input.previousSceneIds) ? input.previousSceneIds : [],
+      replaceSceneIds: Array.isArray(input.replaceSceneIds) ? input.replaceSceneIds : [],
+      chapterTitle: String(input.chapterTitle || ''),
+      bookId: String(input.bookId || ''),
+      chapterIndex: Number.isInteger(input.chapterIndex) ? input.chapterIndex : null,
+    },
+  });
   queueMicrotask(pumpQueue);
   return task;
 }
@@ -570,7 +849,42 @@ export function enqueueSoundGeneration(input) {
 }
 
 export function enqueueProjectExport(input) {
-  const task = createPersistentTask({ kind: 'export-project', projectId: input.projectId, payload: {} });
+  const payload = {
+    ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
+    ...(Array.isArray(input.sceneIds) && input.sceneIds.length ? { sceneIds: input.sceneIds } : {}),
+  };
+  const task = createPersistentTask({ kind: 'export-project', projectId: input.projectId, payload });
+  queueMicrotask(pumpQueue);
+  return task;
+}
+
+export function enqueueM4bExport(input) {
+  const payload = {
+    ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
+    ...(input.sceneId ? { sceneId: String(input.sceneId) } : {}),
+    ...(Array.isArray(input.sceneIds) && input.sceneIds.length ? { sceneIds: input.sceneIds } : {}),
+    ...(input.author ? { author: String(input.author).slice(0, 60) } : {}),
+    ...(input.coverTheme ? { coverTheme: String(input.coverTheme) } : {}),
+    ...(input.includeSpeaker !== undefined ? { includeSpeaker: Boolean(input.includeSpeaker) } : {}),
+  };
+  const task = createPersistentTask({ kind: 'export-m4b', projectId: input.projectId, sceneId: input.sceneId || '', payload });
+  queueMicrotask(pumpQueue);
+  return task;
+}
+
+export function enqueueVideoExport(input) {
+  const payload = {
+    ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
+    ...(input.sceneId ? { sceneId: String(input.sceneId) } : {}),
+    ...(Array.isArray(input.sceneIds) && input.sceneIds.length ? { sceneIds: input.sceneIds } : {}),
+    ...(input.aspect ? { aspect: String(input.aspect) } : {}),
+    ...(input.coverTheme ? { coverTheme: String(input.coverTheme) } : {}),
+    ...(input.author ? { author: String(input.author).slice(0, 60) } : {}),
+    ...(input.burnSubtitles !== undefined ? { burnSubtitles: Boolean(input.burnSubtitles) } : {}),
+    ...(input.includeSpeaker !== undefined ? { includeSpeaker: Boolean(input.includeSpeaker) } : {}),
+    ...(input.showWaveform !== undefined ? { showWaveform: Boolean(input.showWaveform) } : {}),
+  };
+  const task = createPersistentTask({ kind: 'export-video', projectId: input.projectId, sceneId: input.sceneId || '', payload });
   queueMicrotask(pumpQueue);
   return task;
 }

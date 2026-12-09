@@ -85,8 +85,8 @@ export function App() {
             </AnimatedContent>
             <AnimatedContent delay={1.45}>
               <div className="hero-meta">
-                <span><b><CountUp to={20} /></b> 条内置 CC0 素材</span>
-                <span><b><CountUp to={5} /></b> 阶段断点流水线</span>
+                <span><b><CountUp to={60} /></b> 条内置 CC0 素材</span>
+                <span><b><CountUp to={6} /></b> 阶段断点流水线</span>
                 <span><b><CountUp to={0} /></b> 密钥即可跑通</span>
                 <span>项目和音频<b> 只存在你的电脑上</b></span>
               </div>
@@ -106,9 +106,9 @@ export function App() {
       <Section id="features" kicker="为什么是声场" title="不只是一台配音机，是一位能被你指挥的导演" sub="市面上的工具停在“角色换个音色”。声场把每一句台词的表演——情绪、强度、潜台词、声音距离——变成可编辑、可缓存、可断点恢复的生产参数。">
         <div className="grid-3">
           {[
-            { chip: '◆ 导演层', title: '逐句调表演', body1: '每句台词独立携带情绪 / 强度 / 潜台词 / 声音距离，折叠为一条语音指令送入模型。', body2: '方向实验室：同一句台词三种演法并排试听，满意再应用——应用后再生成立即命中缓存。', spot: 'rgb(240 150 60 / 12%)' },
-            { chip: '◆ 工程可靠性', title: '一条流水线跑完整本书', body1: '拆解 → 音色 → 生成 → 体检 → 导出，五阶段断点续跑；单句失败不废整批，重试只补失败句。', body2: '没改过的句子不会重配，也不会重复扣费；300 多句的整集，审听页 2 秒内打开。', spot: 'rgb(103 212 174 / 10%)' },
-            { chip: '◆ 本地优先', title: '项目和音频攥在自己手里', body1: '项目、音频与任务全部留在本机；凭证权限 0600，服务只绑回环地址。', body2: '语音引擎四选一：本机 Breeze（免费、离线、声音克隆；权重仅限非商用）/ 豆包语音 / 自定义 HTTP / 离线演示。各引擎的设置分开保存，切换不丢配置。', spot: 'rgb(180 140 232 / 12%)' },
+            { chip: '◆ 导演与声场', title: '逐句调表演，电影级空间混音', body1: '每句台词独立携带情绪 / 强度 / 潜台词 / 声音距离与左右声像轨迹，支持负间隔抢白叠音与场景交叉淡化。', body2: '方向实验室支持三种演法并排试听，应用后直接命中缓存；离线声纹漂移体检与跨作品声优库守住全书不串音。', spot: 'rgb(240 150 60 / 12%)' },
+            { chip: '◆ 长篇流水线', title: '从整书拆解到多格式成片', body1: '拆解 → 音色 → 生成 → 素材 → 体检 → 导出，六阶段断点续跑；支持分集导出、单章原地重拆与安全磁盘清理。', body2: '一次混音同步输出广播响度 MP3、带章节封面的 M4B 有声书、SRT/LRC 同步字幕，以及 16:9 / 9:16 / 1:1 波形字幕 MP4 视频。', spot: 'rgb(103 212 174 / 10%)' },
+            { chip: '◆ 本地优先', title: '多引擎自由切换，数据留在本地', body1: '项目、音频、个人声优库与任务全部留在本机；凭证权限 0600，参考音支持本地 MLX-Whisper 自动转写不外发。', body2: '内置 8 种语音引擎：本机 Breeze（免费、离线、克隆；权重仅限非商用）/ 豆包 / Fish Audio / CosyVoice / IndexTTS / OpenAI 兼容 / 自定义 HTTP / 离线演示，配置分槽独立保存。', spot: 'rgb(180 140 232 / 12%)' },
           ].map((card, index) => (
             <AnimatedContent key={card.title} delay={index * 0.12}>
               <SpotlightCard className="card" spotlightColor={card.spot}>
@@ -125,12 +125,12 @@ export function App() {
       <Section id="pipeline" kicker="制作管线" title="从一章小说到一集成片" sub="每个环节都有可视化界面与质量检查，任何一步都可以人工介入修正。">
         <div className="pipe">
           {[
-            { i: '01', b: '小说导入', s: 'TXT 粘贴或上传' },
-            { i: '02', b: '智能拆解', s: '场景 / 角色 / 对白 / 声音事件' },
-            { i: '03', b: '音色映射', s: '声音克隆（5–30 秒录音）/ 豆包音色' },
-            { i: '04', b: '导演与生成', s: '逐句表演参数 · 方向实验室', accent: true },
-            { i: '05', b: '声音世界', s: '推荐 / 内置 CC0 / AI 生成 / 导入' },
-            { i: '06', b: '混音导出', s: '侧链闪避 · 整集 MP3 + 来源清单' },
+            { i: '01', b: '整书导入', s: 'TXT / EPUB / DOCX 分章续传' },
+            { i: '02', b: '智能拆解', s: '场景 / 角色 / 情绪弧线 / 拟音' },
+            { i: '03', b: '音色与声优库', s: '声音克隆 + 本地 ASR / 8 引擎' },
+            { i: '04', b: '导演与生成', s: '表演参数 · 方向实验室 · 漂移体检', accent: true },
+            { i: '05', b: '声音世界', s: '推荐 / 60 条 CC0 / AI 生成 / 导入' },
+            { i: '06', b: '混音与分发', s: '空间声像 · MP3 / M4B / MP4 / 字幕' },
           ].map((step, index) => (
             <AnimatedContent key={step.i} delay={index * 0.1} distance={22} className={`step-slot ${step.accent ? 'is-accent-slot' : ''}`}>
               <div className={`step ${step.accent ? 'is-accent' : ''}`}><i>{step.i}</i><b>{step.b}</b><small>{step.s}</small></div>
@@ -145,7 +145,7 @@ export function App() {
             <ul>
               <li><span><b>示例项目自动就位</b>：《西游记 · 三打白骨精》公版节选，19 句台词带完整导演参数。</span></li>
               <li><span><b>离线演示引擎</b>：不配任何密钥即可体验完整的一键成片流水线。</span></li>
-              <li><span><b>内置 CC0 素材库</b>：20 条环境声 / 音效 / 音乐情绪床，按描述智能推荐。</span></li>
+              <li><span><b>内置 CC0 素材库</b>：60 条环境声 / 音效 / 音乐情绪床，按描述智能推荐。</span></li>
               <li><span><b>拆自己的小说需要文本模型</b>：TXT / EPUB / DOCX / Markdown / HTML 整本导入、按章续传；先在设置页填 OpenAI 兼容的文本模型（本地 Ollama 也行）。</span></li>
             </ul>
             <p className="note"><b>演示引擎的定位：链路是真的，声音是假的。</b>接上本机 Breeze 就是免费的真实人声（权重仅限非商业用途）；想用云端，也可以填豆包语音的 Key。</p>

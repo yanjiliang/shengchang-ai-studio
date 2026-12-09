@@ -1,5 +1,29 @@
 # shengchang-ai-drama-studio
 
+## 0.3.0
+
+### Minor Changes
+
+- **路线 1：声音一致性闭环（声纹漂移体检、角色合并、参考音历史与跨作品声优库）**
+  - 新增纯离线声学声纹一致性检测（`server/voice-drift.js`），逐句比对基频（F0）与谱质心/能量包络，标记可疑漂移台词并接入一键成片「体检」阶段与质量审听页。
+  - 新增角色合并（`POST /api/projects/:projectId/roles/merge`），可将分章拆出的同名/别名角色安全合并，保留已锁定参考音与全部台词归属。
+  - 参考音支持多版本历史留档与一键回滚，并新增跨作品「个人声优库」（`GET/POST/PATCH/DELETE /api/voice-library`），支持将定妆参考音存入声优库并在新作品中一键套用。
+- **路线 2：长篇工作流升级（作品中心、一键安全清理、单章/单场重拆与分集导出）**
+  - 新增作品中心（`ProjectsView`）：支持多作品搜索、重命名、归档/恢复、彻底删除、全站成片导出历史与实时磁盘占用统计。
+  - 新增安全存储清理（`GET /api/storage/summary`、`POST /api/storage/cleanup`），基于全量引用扫描仅清理未引用缓存、孤立媒体与预混文件，严格保护活跃/归档作品引用音频、自定义封面、个人声优库与内置素材。
+  - 支持已导入章节与单个场景的原地重新拆解（保留已有角色表与已锁定音色）；新增分集编排（自动按场景/时长分集、拖拽调序）与按分集独立导出。
+- **路线 3：电影感听感上限（空间声像、抢白叠音、场景交叉淡化、60 条内置素材与音效自检）**
+  - 在 `shared/mix-defaults.mjs` 与 FFmpeg 混音图新增静态左右声像、动态声像扫掠（`pan` → `panEnd`）、负间隔抢白叠音（`gapAfterMs` 低至 `-2000ms`）与场景间等功率正弦交叉淡化（`acrossfade`），前后端时间轴毫秒级对齐。
+  - 内置 CC0 声音素材库由 20 条扩充至 **60 条**（20 环境声 / 26 动作音效 / 14 音乐情绪床），同步升级离线规则推荐同义词表与精确标签加权。
+  - 设置页拆分独立音效配置区，新增 `POST /api/config/test-sfx` 连通性测试与即时试听。
+- **路线 4：多引擎扩展与本地参考音自动转写（ASR）**
+  - 语音引擎由 4 种扩展至 **8 种**：在本地 Breeze-TTS-2、豆包语音、自定义 HTTP、离线演示之外，新增 **Fish Audio**、**CosyVoice**、**IndexTTS**、**OpenAI 兼容 TTS**（均支持独立分槽配置保存与 `POST /api/config/test-tts` 实时试听测试）。
+  - 新增参考音上传自动转写（`POST /api/projects/:projectId/roles/:roleId/voice-reference/transcribe`）与 `POST /api/config/test-asr` 连通性检测，支持 Breeze 内置 MLX-Whisper（`/transcribe`）、本机 Whisper CLI（`mlx_whisper` / `whisper`）及 OpenAI 兼容转写接口，支持本地级联回退且绝不静默外发。
+- **路线 5：成品分发与展示（同步字幕、M4B 章节有声书与封面波形字幕 MP4 视频成片）**
+  - 新增毫秒级同步字幕引擎（`.srt` / `.lrc` / `.vtt`），自动过滤非对白轨并处理长句按标点切分与抢白叠音无重叠切换；新增 `GET /api/projects/:projectId/subtitles` 即时下载/预览，且单场/分集/整集/一键成片导出均自动随片生成 `.srt` 与 `.lrc`。
+  - 新增作品自定义封面管理（`POST/DELETE /api/projects/:projectId/cover`，支持 PNG/JPEG/WebP）与 4 套内置影院封面主题。
+  - 新增异步导出任务 `POST /api/projects/:projectId/export-m4b`（直压 AAC 192k + `FFMETADATA1` 分场景章节标记 + `attached_pic` 内置封面）与 `POST /api/projects/:projectId/export-video`（16:9 / 9:16 / 1:1 三画幅 H.264 + AAC，含封面海报、FFmpeg `showwaves` 动态音频波形、硬烧录中文字幕 PNG 轨与 `mov_text` 软字幕轨），制作中心新增「分发成片」工作台并在作品中心统一展示 MP3 / M4B / MP4 成片历史。
+
 ## 0.2.0
 
 ### Minor Changes
